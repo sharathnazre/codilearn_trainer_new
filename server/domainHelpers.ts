@@ -1,8 +1,6 @@
-import { db } from './db.ts';
-import { logAudit } from './auth.ts';
+import { db, type DbClient, withTransaction } from './db.ts';
 
 export function getReferenceDate(): string {
-  // Use current UTC date formatted YYYY-MM-DD (or 2026-12-17 baseline)
   return new Date().toISOString().slice(0, 10);
 }
 
@@ -12,11 +10,10 @@ export function diffDays(fromYmd: string, toYmd: string): number {
   return Math.round((b - a) / (1000 * 60 * 60 * 24));
 }
 
-export function getSettingsMap(): Record<string, unknown> {
-  const rows = db.prepare('SELECT setting_key, setting_value_json FROM application_settings').all() as Array<{
-    setting_key: string;
-    setting_value_json: string;
-  }>;
+export async function getSettingsMap(): Promise<Record<string, unknown>> {
+  const rows = await db.query<{ setting_key: string; setting_value_json: string }>(
+    'SELECT setting_key, setting_value_json FROM application_settings'
+  );
   const map: Record<string, unknown> = {};
   for (const row of rows) {
     try {
@@ -78,17 +75,19 @@ export function computeBatchEnrollmentStatus(
   return { enrollmentStatus: 'Open', daysUntilClosing, availableSeats };
 }
 
-export function computeLearnerMetrics(learnerId: number) {
-  const settings = getSettingsMap();
+export async function computeLearnerMetrics(learnerId: number) {
+  const settings = await getSettingsMap();
   const attendanceThreshold = Number(settings.attendanceThreshold ?? 75);
   const lowProgressThreshold = Number(settings.lowProgressThreshold ?? 50);
   const maxMissedBeforeAlert = Number(settings.maxMissedTopicsBeforeAlert ?? 2);
 
-  const learner = db
-    .prepare('SELECT id, current_batch_id, course_id, enrollment_status, enrollment_date FROM learners WHERE id = ?')
-    .get(learnerId) as
-    | { id: number; current_batch_id: number | null; course_id: number; enrollment_status: string; enrollment_date: string }
-    | undefined;
+  const learner = await db.queryOne<{
+    id: number;
+    current_batch_id: number | null;
+    course_id: number;
+    enrollment_status: string;
+    enrollment_date: string;
+  }>('SELECT id, current_batch_id, course_id, enrollment_status, enrollment_date FROM learners WHERE id = ?', [learnerId]);
 
   if (!learner) {
     return {
@@ -111,14 +110,13 @@ export function computeLearnerMetrics(learnerId: number) {
     };
   }
 
-  const attRows = db
-    .prepare(
-      `SELECT a.status
-       FROM attendance a
-       JOIN class_sessions cs ON cs.id = a.session_id
-       WHERE a.learner_id = ? AND cs.session_status != 'Cancelled'`
-    )
-    .all(learnerId) as Array<{ status: string }>;
+  const attRows = await db.query<{ status: string }>(
+    `SELECT a.status
+     FROM attendance a
+     JOIN class_sessions cs ON cs.id = a.session_id
+     WHERE a.learner_id = ? AND cs.session_status != 'Cancelled'`,
+    [learnerId]
+  );
 
   const totalSessions = attRows.length;
   const attendedSessions = attRows.filter((r) => r.status === 'Present').length;
@@ -133,69 +131,62 @@ export function computeLearnerMetrics(learnerId: number) {
 
   let topicsTotal = 0;
   if (learner.current_batch_id) {
-    const batch = db
-      .prepare('SELECT course_version_id FROM batches WHERE id = ?')
-      .get(learner.current_batch_id) as { course_version_id: number } | undefined;
+    const batch = await db.queryOne<{ course_version_id: number }>(
+      'SELECT course_version_id FROM batches WHERE id = ?',
+      [learner.current_batch_id]
+    );
     if (batch) {
-      topicsTotal = (
-        db
-          .prepare(
-            `SELECT COUNT(*) as c
-             FROM course_topics ct
-             JOIN course_modules cm ON cm.id = ct.module_id
-             WHERE cm.course_version_id = ? AND ct.is_active = 1 AND cm.is_active = 1`
-          )
-          .get(batch.course_version_id) as { c: number }
-      ).c;
+      const cntRow = await db.queryOne<{ c: number }>(
+        `SELECT COUNT(*) as c
+         FROM course_topics ct
+         JOIN course_modules cm ON cm.id = ct.module_id
+         WHERE cm.course_version_id = ? AND ct.is_active = 1 AND cm.is_active = 1`,
+        [batch.course_version_id]
+      );
+      topicsTotal = Number(cntRow?.c || 0);
     }
   }
 
-  const progRows = db
-    .prepare('SELECT status FROM student_topic_progress WHERE learner_id = ?')
-    .all(learnerId) as Array<{ status: string }>;
+  const progRows = await db.query<{ status: string }>(
+    'SELECT status FROM student_topic_progress WHERE learner_id = ?',
+    [learnerId]
+  );
 
   const topicsCompleted = progRows.filter((p) => p.status === 'Completed').length;
   const topicsRevisionRequired = progRows.filter((p) => p.status === 'Revision Required' || p.status === 'Practical Pending').length;
   const topicsPending = Math.max(0, topicsTotal - topicsCompleted);
   const courseProgressPct = topicsTotal > 0 ? Math.round((topicsCompleted / topicsTotal) * 100) : 0;
 
-  const pendingMissedTopics = (
-    db
-      .prepare(
-        `SELECT COUNT(*) as c FROM student_missed_topics
-         WHERE learner_id = ? AND revision_status IN ('Pending', 'Revision Scheduled')`
-      )
-      .get(learnerId) as { c: number }
-  ).c;
+  const missedRow = await db.queryOne<{ c: number }>(
+    `SELECT COUNT(*) as c FROM student_missed_topics
+     WHERE learner_id = ? AND revision_status IN ('Pending', 'Revision Scheduled')`,
+    [learnerId]
+  );
+  const pendingMissedTopics = Number(missedRow?.c || 0);
 
   let pendingAssignments = 0;
   if (learner.current_batch_id) {
-    const totalAsg = (
-      db
-        .prepare('SELECT COUNT(*) as c FROM assignments WHERE batch_id = ? AND (learner_id IS NULL OR learner_id = ?)')
-        .get(learner.current_batch_id, learnerId) as { c: number }
-    ).c;
-    const submittedAsg = (
-      db
-        .prepare(
-          `SELECT COUNT(*) as c FROM assignment_submissions s
-           JOIN assignments a ON a.id = s.assignment_id
-           WHERE s.learner_id = ? AND a.batch_id = ?`
-        )
-        .get(learnerId, learner.current_batch_id) as { c: number }
-    ).c;
-    pendingAssignments = Math.max(0, totalAsg - submittedAsg);
+    const totalAsgRow = await db.queryOne<{ c: number }>(
+      'SELECT COUNT(*) as c FROM assignments WHERE batch_id = ? AND (learner_id IS NULL OR learner_id = ?)',
+      [learner.current_batch_id, learnerId]
+    );
+    const submittedAsgRow = await db.queryOne<{ c: number }>(
+      `SELECT COUNT(*) as c FROM assignment_submissions s
+       JOIN assignments a ON a.id = s.assignment_id
+       WHERE s.learner_id = ? AND a.batch_id = ?`,
+      [learnerId, learner.current_batch_id]
+    );
+    pendingAssignments = Math.max(0, Number(totalAsgRow?.c || 0) - Number(submittedAsgRow?.c || 0));
   }
 
-  const assessAvgRow = db
-    .prepare(
-      `SELECT AVG((ar.marks_obtained * 100.0) / am.max_marks) as avg_pct
-       FROM assessment_results ar
-       JOIN assessments am ON am.id = ar.assessment_id
-       WHERE ar.learner_id = ? AND am.max_marks > 0`
-    )
-    .get(learnerId) as { avg_pct: number | null };
-  const assessmentAvg = assessAvgRow?.avg_pct != null ? Math.round(assessAvgRow.avg_pct) : 0;
+  const assessAvgRow = await db.queryOne<{ avg_pct: number | null }>(
+    `SELECT AVG((ar.marks_obtained * 100.0) / am.max_marks) as avg_pct
+     FROM assessment_results ar
+     JOIN assessments am ON am.id = ar.assessment_id
+     WHERE ar.learner_id = ? AND am.max_marks > 0`,
+    [learnerId]
+  );
+  const assessmentAvg = assessAvgRow?.avg_pct != null ? Math.round(Number(assessAvgRow.avg_pct)) : 0;
 
   const attentionReasons: string[] = [];
   if (learner.enrollment_status !== 'Cancelled' && learner.enrollment_status !== 'Completed') {
@@ -252,33 +243,33 @@ export interface AttendanceInputItem {
 
 const VALID_ATTENDANCE_STATUSES = new Set(['Present', 'Absent', 'Late', 'Excused']);
 
-export function saveSessionAttendanceTx(
+export async function saveSessionAttendanceWithClient(
+  client: DbClient,
   sessionId: number,
   items: AttendanceInputItem[],
   submitFinal: boolean,
   actorUserId: number,
   ipAddress = ''
-): { saved: number; missedIdentified: number } {
-  const session = db
-    .prepare('SELECT id, batch_id, session_date, attendance_submitted FROM class_sessions WHERE id = ?')
-    .get(sessionId) as
-    | { id: number; batch_id: number; session_date: string; attendance_submitted: number }
-    | undefined;
+): Promise<{ saved: number; missedIdentified: number }> {
+  const session = await client.queryOne<{
+    id: number;
+    batch_id: number;
+    session_date: string;
+    attendance_submitted: number;
+  }>('SELECT id, batch_id, session_date, attendance_submitted FROM class_sessions WHERE id = ?', [sessionId]);
 
   if (!session) {
     throw new Error('Session not found');
   }
 
-  const activeRosterCount = (
-    db
-      .prepare(
-        `SELECT COUNT(*) as c
-         FROM batch_students bs
-         JOIN learners l ON l.id = bs.learner_id
-         WHERE bs.batch_id = ? AND bs.is_current = 1 AND l.deleted_at IS NULL AND l.enrollment_status != 'Inactive'`
-      )
-      .get(session.batch_id) as { c: number }
-  ).c;
+  const activeRosterRow = await client.queryOne<{ c: number }>(
+    `SELECT COUNT(*) as c
+     FROM batch_students bs
+     JOIN learners l ON l.id = bs.learner_id
+     WHERE bs.batch_id = ? AND bs.is_current = 1 AND l.deleted_at IS NULL AND l.enrollment_status != 'Inactive'`,
+    [session.batch_id]
+  );
+  const activeRosterCount = Number(activeRosterRow?.c || 0);
 
   if (submitFinal) {
     if (activeRosterCount > 0 && items.length === 0) {
@@ -290,76 +281,51 @@ export function saveSessionAttendanceTx(
     }
     if (activeRosterCount > 0 && items.length < activeRosterCount) {
       const providedIds = new Set(items.map((i) => Number(i.learnerId)));
-      const rosterIds = db
-        .prepare(
-          `SELECT l.id FROM batch_students bs JOIN learners l ON l.id = bs.learner_id
-           WHERE bs.batch_id = ? AND bs.is_current = 1 AND l.deleted_at IS NULL AND l.enrollment_status != 'Inactive'`
-        )
-        .all(session.batch_id) as Array<{ id: number }>;
-      const missingCount = rosterIds.filter((r) => !providedIds.has(r.id)).length;
+      const rosterIds = await client.query<{ id: number }>(
+        `SELECT l.id FROM batch_students bs JOIN learners l ON l.id = bs.learner_id
+         WHERE bs.batch_id = ? AND bs.is_current = 1 AND l.deleted_at IS NULL AND l.enrollment_status != 'Inactive'`,
+        [session.batch_id]
+      );
+      const missingCount = rosterIds.filter((r) => !providedIds.has(Number(r.id))).length;
       if (missingCount > 0) {
         throw new Error(`Please mark attendance for all learners (${missingCount} still unmarked) before saving.`);
       }
     }
   }
 
-  const sessionTopicRows = db
-    .prepare('SELECT topic_id FROM session_topics WHERE session_id = ?')
-    .all(sessionId) as Array<{ topic_id: number }>;
-  const allSessionTopicIds = sessionTopicRows.map((r) => r.topic_id);
+  const sessionTopicRows = await client.query<{ topic_id: number }>(
+    'SELECT topic_id FROM session_topics WHERE session_id = ?',
+    [sessionId]
+  );
+  const allSessionTopicIds = sessionTopicRows.map((r) => Number(r.topic_id));
 
   let saved = 0;
   let missedIdentified = 0;
 
-  const tx = db.transaction(() => {
-    const findExistingAtt = db.prepare('SELECT id, status, remarks FROM attendance WHERE session_id = ? AND learner_id = ?');
-    const deleteDraftAtt = db.prepare('DELETE FROM attendance WHERE session_id = ? AND learner_id = ?');
-    const upsertAtt = db.prepare(
+  for (const item of items) {
+    if (!VALID_ATTENDANCE_STATUSES.has(item.status)) {
+      if (!submitFinal && Number(session.attendance_submitted) === 0) {
+        await client.execute('DELETE FROM attendance WHERE session_id = ? AND learner_id = ?', [sessionId, item.learnerId]);
+      }
+      continue;
+    }
+
+    const existing = await client.queryOne<{ id: number; status: string; remarks: string }>(
+      'SELECT id, status, remarks FROM attendance WHERE session_id = ? AND learner_id = ?',
+      [sessionId, item.learnerId]
+    );
+
+    await client.execute(
       `INSERT INTO attendance (session_id, learner_id, status, check_in_time, check_out_time, remarks, marked_by_user_id, updated_by_user_id)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(session_id, learner_id) DO UPDATE SET
-         status = excluded.status,
-         check_in_time = excluded.check_in_time,
-         check_out_time = excluded.check_out_time,
-         remarks = excluded.remarks,
-         updated_by_user_id = excluded.updated_by_user_id,
-         updated_at = datetime('now')`
-    );
-
-    const findPendingMissed = db.prepare(
-      `SELECT id FROM student_missed_topics
-       WHERE learner_id = ? AND topic_id = ? AND revision_status IN ('Pending', 'Revision Scheduled')`
-    );
-    const insertMissed = db.prepare(
-      `INSERT INTO student_missed_topics (learner_id, batch_id, session_id, topic_id, missed_reason, revision_status, follow_up_date, remarks)
-       VALUES (?, ?, ?, ?, ?, 'Pending', date(?, '+3 days'), ?)`
-    );
-    const upsertProgress = db.prepare(
-      `INSERT INTO student_topic_progress (learner_id, batch_id, topic_id, status, practical_status, trainer_remarks, last_session_id, updated_by_user_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(learner_id, batch_id, topic_id) DO UPDATE SET
-         status = CASE
-           WHEN student_topic_progress.status = 'Completed' THEN 'Completed'
-           ELSE excluded.status
-         END,
-         last_session_id = excluded.last_session_id,
-         updated_by_user_id = excluded.updated_by_user_id,
-         updated_at = datetime('now')`
-    );
-
-    for (const item of items) {
-      if (!VALID_ATTENDANCE_STATUSES.has(item.status)) {
-        if (!submitFinal && session.attendance_submitted === 0) {
-          deleteDraftAtt.run(sessionId, item.learnerId);
-        }
-        continue;
-      }
-
-      const existing = findExistingAtt.get(sessionId, item.learnerId) as
-        | { id: number; status: string; remarks: string }
-        | undefined;
-
-      upsertAtt.run(
+       ON DUPLICATE KEY UPDATE
+         status = VALUES(status),
+         check_in_time = VALUES(check_in_time),
+         check_out_time = VALUES(check_out_time),
+         remarks = VALUES(remarks),
+         updated_by_user_id = VALUES(updated_by_user_id),
+         updated_at = NOW()`,
+      [
         sessionId,
         item.learnerId,
         item.status,
@@ -367,120 +333,160 @@ export function saveSessionAttendanceTx(
         item.checkOutTime || '',
         item.remarks || '',
         actorUserId,
-        actorUserId
-      );
-      saved++;
+        actorUserId,
+      ]
+    );
+    saved++;
 
-      if (session.attendance_submitted === 1 && existing && (existing.status !== item.status || existing.remarks !== (item.remarks || ''))) {
-        logAudit(
+    if (
+      Number(session.attendance_submitted) === 1 &&
+      existing &&
+      (existing.status !== item.status || (existing.remarks || '') !== (item.remarks || ''))
+    ) {
+      await client.execute(
+        `INSERT INTO audit_logs (user_id, action, entity_type, entity_id, old_value_json, new_value_json, ip_address)
+         VALUES (?, 'ATTENDANCE_CORRECTION', 'attendance', ?, ?, ?, ?)`,
+        [
           actorUserId,
-          'ATTENDANCE_CORRECTION',
-          'attendance',
           existing.id,
-          { sessionId, learnerId: item.learnerId, status: existing.status, remarks: existing.remarks },
-          { sessionId, learnerId: item.learnerId, status: item.status, remarks: item.remarks || '' },
-          ipAddress
-        );
-      }
+          JSON.stringify({ sessionId, learnerId: item.learnerId, status: existing.status, remarks: existing.remarks || '' }),
+          JSON.stringify({ sessionId, learnerId: item.learnerId, status: item.status, remarks: item.remarks || '' }),
+          ipAddress,
+        ]
+      );
+    }
 
-      // Attendance never marks topics Completed automatically!
-      // Present -> Attended / Not Evaluated (if not already Completed)
-      // Absent -> Missed Session + create deduplicated pending missed topic
-      // Late -> missedTopicIds marked as Missed Session / Revision Required
-      if (item.status === 'Present' || item.status === 'Excused') {
-        for (const topicId of allSessionTopicIds) {
-          upsertProgress.run(
+    const upsertProgressSql = `
+      INSERT INTO student_topic_progress (learner_id, batch_id, topic_id, status, practical_status, trainer_remarks, last_session_id, updated_by_user_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ON DUPLICATE KEY UPDATE
+        status = IF(student_topic_progress.status = 'Completed', 'Completed', VALUES(status)),
+        last_session_id = VALUES(last_session_id),
+        updated_by_user_id = VALUES(updated_by_user_id),
+        updated_at = NOW()
+    `;
+
+    if (item.status === 'Present' || item.status === 'Excused') {
+      for (const topicId of allSessionTopicIds) {
+        await client.execute(upsertProgressSql, [
+          item.learnerId,
+          session.batch_id,
+          topicId,
+          'Attended / Not Evaluated',
+          'Pending',
+          '',
+          sessionId,
+          actorUserId,
+        ]);
+      }
+    } else if (item.status === 'Absent') {
+      for (const topicId of allSessionTopicIds) {
+        await client.execute(upsertProgressSql, [
+          item.learnerId,
+          session.batch_id,
+          topicId,
+          'Missed Session',
+          'Pending',
+          'Absent in session',
+          sessionId,
+          actorUserId,
+        ]);
+        const dup = await client.queryOne<{ id: number }>(
+          `SELECT id FROM student_missed_topics
+           WHERE learner_id = ? AND topic_id = ? AND revision_status IN ('Pending', 'Revision Scheduled')`,
+          [item.learnerId, topicId]
+        );
+        if (!dup) {
+          await client.execute(
+            `INSERT INTO student_missed_topics (learner_id, batch_id, session_id, topic_id, missed_reason, revision_status, follow_up_date, remarks)
+             VALUES (?, ?, ?, ?, 'Absent', 'Pending', DATE_FORMAT(DATE_ADD(?, INTERVAL 3 DAY), '%Y-%m-%d'), ?)`,
+            [
+              item.learnerId,
+              session.batch_id,
+              sessionId,
+              topicId,
+              session.session_date,
+              'Automatically identified from session absence',
+            ]
+          );
+          missedIdentified++;
+        }
+      }
+    } else if (item.status === 'Late') {
+      const missedSet = new Set(item.missedTopicIds ?? []);
+      for (const topicId of allSessionTopicIds) {
+        if (missedSet.has(topicId)) {
+          await client.execute(upsertProgressSql, [
+            item.learnerId,
+            session.batch_id,
+            topicId,
+            'Revision Required',
+            'Pending',
+            'Missed before late arrival',
+            sessionId,
+            actorUserId,
+          ]);
+          const dup = await client.queryOne<{ id: number }>(
+            `SELECT id FROM student_missed_topics
+             WHERE learner_id = ? AND topic_id = ? AND revision_status IN ('Pending', 'Revision Scheduled')`,
+            [item.learnerId, topicId]
+          );
+          if (!dup) {
+            await client.execute(
+              `INSERT INTO student_missed_topics (learner_id, batch_id, session_id, topic_id, missed_reason, revision_status, follow_up_date, remarks)
+               VALUES (?, ?, ?, ?, 'Late Arrival', 'Pending', DATE_FORMAT(DATE_ADD(?, INTERVAL 3 DAY), '%Y-%m-%d'), ?)`,
+              [
+                item.learnerId,
+                session.batch_id,
+                sessionId,
+                topicId,
+                session.session_date,
+                'Missed topic segment due to late arrival',
+              ]
+            );
+            missedIdentified++;
+          }
+        } else {
+          await client.execute(upsertProgressSql, [
             item.learnerId,
             session.batch_id,
             topicId,
             'Attended / Not Evaluated',
             'Pending',
-            '',
+            'Joined late; attended topic',
             sessionId,
-            actorUserId
-          );
-        }
-      } else if (item.status === 'Absent') {
-        for (const topicId of allSessionTopicIds) {
-          upsertProgress.run(
-            item.learnerId,
-            session.batch_id,
-            topicId,
-            'Missed Session',
-            'Pending',
-            'Absent in session',
-            sessionId,
-            actorUserId
-          );
-          const dup = findPendingMissed.get(item.learnerId, topicId);
-          if (!dup) {
-            insertMissed.run(
-              item.learnerId,
-              session.batch_id,
-              sessionId,
-              topicId,
-              'Absent',
-              session.session_date,
-              'Automatically identified from session absence'
-            );
-            missedIdentified++;
-          }
-        }
-      } else if (item.status === 'Late') {
-        const missedSet = new Set(item.missedTopicIds ?? []);
-        for (const topicId of allSessionTopicIds) {
-          if (missedSet.has(topicId)) {
-            upsertProgress.run(
-              item.learnerId,
-              session.batch_id,
-              topicId,
-              'Revision Required',
-              'Pending',
-              'Missed before late arrival',
-              sessionId,
-              actorUserId
-            );
-            const dup = findPendingMissed.get(item.learnerId, topicId);
-            if (!dup) {
-              insertMissed.run(
-                item.learnerId,
-                session.batch_id,
-                sessionId,
-                topicId,
-                'Late Arrival',
-                session.session_date,
-                'Missed topic segment due to late arrival'
-              );
-              missedIdentified++;
-            }
-          } else {
-            upsertProgress.run(
-              item.learnerId,
-              session.batch_id,
-              topicId,
-              'Attended / Not Evaluated',
-              'Pending',
-              'Joined late; attended topic',
-              sessionId,
-              actorUserId
-            );
-          }
+            actorUserId,
+          ]);
         }
       }
     }
+  }
 
-    if (submitFinal) {
-      db.prepare(
-        `UPDATE class_sessions
-         SET attendance_submitted = 1,
-             attendance_submitted_at = COALESCE(attendance_submitted_at, datetime('now')),
-             updated_at = datetime('now')
-         WHERE id = ?`
-      ).run(sessionId);
-      logAudit(actorUserId, 'SUBMIT_ATTENDANCE', 'class_sessions', sessionId, null, { count: saved, missedIdentified }, ipAddress);
-    }
-  });
+  if (submitFinal) {
+    await client.execute(
+      `UPDATE class_sessions
+       SET attendance_submitted = 1,
+           attendance_submitted_at = COALESCE(attendance_submitted_at, DATE_FORMAT(NOW(), '%Y-%m-%d %H:%i:%s')),
+           updated_at = NOW()
+       WHERE id = ?`,
+      [sessionId]
+    );
+    await client.execute(
+      `INSERT INTO audit_logs (user_id, action, entity_type, entity_id, old_value_json, new_value_json, ip_address)
+       VALUES (?, 'SUBMIT_ATTENDANCE', 'class_sessions', ?, NULL, ?, ?)`,
+      [actorUserId, sessionId, JSON.stringify({ count: saved, missedIdentified }), ipAddress]
+    );
+  }
 
-  tx();
   return { saved, missedIdentified };
+}
+
+export async function saveSessionAttendanceTx(
+  sessionId: number,
+  items: AttendanceInputItem[],
+  submitFinal: boolean,
+  actorUserId: number,
+  ipAddress = ''
+): Promise<{ saved: number; missedIdentified: number }> {
+  return withTransaction((tx) => saveSessionAttendanceWithClient(tx, sessionId, items, submitFinal, actorUserId, ipAddress));
 }

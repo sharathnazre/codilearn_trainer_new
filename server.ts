@@ -1,11 +1,19 @@
 import 'dotenv/config';
-import express from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import fs from 'fs';
 import http from 'http';
 import path from 'path';
-import { createServer as createViteServer } from 'vite';
-import { db, initializeSchema } from './server/db.ts';
-import { seedDatabaseIfEmpty, ensureRbacAndSidebarSeeded } from './server/seed.ts';
+import {
+  closePool,
+  getLastDatabaseError,
+  getMysqlConfigSummary,
+  initializeSchema,
+  isDatabaseReady,
+  setDatabaseStatus,
+  testMysqlConnection,
+} from './server/db.ts';
+import { ensureRbacAndSidebarSeeded, seedDatabaseIfEmpty } from './server/seed.ts';
+import { importLegacyExportIfTargetEmpty } from './scripts/migrate-sqlite-to-mysql.ts';
 import authRoutes from './server/routes/authRoutes.ts';
 import learnerRoutes from './server/routes/learnerRoutes.ts';
 import batchRoutes from './server/routes/batchRoutes.ts';
@@ -24,11 +32,73 @@ function readCliArg(name: string): string | undefined {
   return undefined;
 }
 
+function readAppVersion(): string {
+  try {
+    const pkgPath = path.resolve(process.cwd(), 'package.json');
+    const parsed = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: string };
+    return parsed.version || '1.0.0';
+  } catch {
+    return '1.0.0';
+  }
+}
+
+function sanitizeErrorMessage(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err || 'Unexpected error');
+  const pwd = process.env.MYSQL_PASSWORD;
+  if (pwd && pwd.length > 0) {
+    return raw.split(pwd).join('***');
+  }
+  return raw;
+}
+
+let initPromise: Promise<boolean> | null = null;
+
+async function ensureDatabaseInitialized(): Promise<boolean> {
+  if (isDatabaseReady()) return true;
+  if (initPromise) return initPromise;
+
+  initPromise = (async () => {
+    try {
+      const conn = await testMysqlConnection();
+      if (!conn.connected) {
+        const msg = conn.error || 'MySQL connection unavailable';
+        setDatabaseStatus(false, msg);
+        const cfg = getMysqlConfigSummary();
+        console.error(
+          `[codiLearn DB] MySQL not ready (host=${cfg.host}, port=${cfg.port}, db=${cfg.database || '(unset)'}, user=${cfg.user || '(unset)'}): ${msg}`
+        );
+        return false;
+      }
+
+      await initializeSchema();
+      await importLegacyExportIfTargetEmpty();
+      await seedDatabaseIfEmpty();
+      await ensureRbacAndSidebarSeeded();
+      await ensureInstallLockIfSeeded();
+      setDatabaseStatus(true, null);
+      console.log(`[codiLearn DB] Connected to MySQL (${conn.version || 'MySQL'}) and verified schema.`);
+      return true;
+    } catch (err) {
+      const msg = sanitizeErrorMessage(err);
+      setDatabaseStatus(false, msg);
+      const cfg = getMysqlConfigSummary();
+      console.error(
+        `[codiLearn DB] Initialization failed (host=${cfg.host}, port=${cfg.port}, db=${cfg.database || '(unset)'}): ${msg}`
+      );
+      return false;
+    } finally {
+      initPromise = null;
+    }
+  })();
+
+  return initPromise;
+}
+
 async function startServer() {
-  initializeSchema();
-  seedDatabaseIfEmpty();
-  ensureRbacAndSidebarSeeded();
-  ensureInstallLockIfSeeded();
+  const appVersion = readAppVersion();
+
+  // Attempt MySQL initialization at startup without crashing HTTP boot if MySQL is temporarily unavailable
+  await ensureDatabaseInitialized();
 
   const app = express();
   const httpServer = http.createServer(app);
@@ -40,6 +110,46 @@ async function startServer() {
   const uploadsDir = path.resolve(process.cwd(), 'storage', 'uploads');
   if (!fs.existsSync(uploadsDir)) fs.mkdirSync(uploadsDir, { recursive: true });
 
+  // Diagnostic health endpoint (never leaks credentials)
+  app.get('/api/health', async (_req, res) => {
+    const conn = await testMysqlConnection();
+    if (conn.connected && !isDatabaseReady()) {
+      await ensureDatabaseInitialized();
+    }
+    const ready = conn.connected && isDatabaseReady();
+    res.status(ready ? 200 : 503).json({
+      status: ready ? 'ok' : 'degraded',
+      app: 'codiLearn Training Management System',
+      version: appVersion,
+      database: {
+        connected: conn.connected,
+        type: 'mysql',
+        ...(conn.connected && conn.version ? { version: conn.version } : {}),
+      },
+      timestamp: new Date().toISOString(),
+    });
+  });
+
+  // Gate DB-backed API routes cleanly when MySQL is unreachable
+  app.use('/api', async (req: Request, res: Response, next: NextFunction) => {
+    if (req.path === '/health') {
+      next();
+      return;
+    }
+    if (!isDatabaseReady()) {
+      const ok = await ensureDatabaseInitialized();
+      if (!ok) {
+        res.status(503).json({
+          error: getLastDatabaseError()
+            ? 'Database service unavailable. Please check MySQL configuration or inspect /api/health.'
+            : 'Database service unavailable.',
+        });
+        return;
+      }
+    }
+    next();
+  });
+
   // Mount API routes
   app.use('/api/auth', authRoutes);
   app.use('/api', authRoutes); // exposes /api/search, /api/notifications, /api/settings, /api/audit-logs, /api/hostinger/*
@@ -49,12 +159,16 @@ async function startServer() {
   app.use('/api', sessionProgressRoutes);
   app.use('/api/system', systemRoutes);
 
-  app.get('/api/health', (_req, res) => {
-    res.json({ status: 'ok', app: 'codiLearn Training Management System' });
-  });
-
   app.use('/api', (_req, res) => {
     res.status(404).json({ error: 'API endpoint not found' });
+  });
+
+  // Global error handler for async routes (never crashes process)
+  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    const msg = sanitizeErrorMessage(err);
+    console.error('[codiLearn API Error]', msg);
+    if (res.headersSent) return;
+    res.status(500).json({ error: msg || 'Internal server error' });
   });
 
   let viteServer: { close: () => Promise<void> } | null = null;
@@ -66,6 +180,7 @@ async function startServer() {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   } else {
+    const { createServer: createViteServer } = await import('vite');
     const hmrDisabled = process.env.DISABLE_HMR === 'true';
     const vite = await createViteServer({
       server: {
@@ -93,7 +208,7 @@ async function startServer() {
       // ignore
     }
     try {
-      db.close();
+      await closePool();
     } catch {
       // ignore
     }
@@ -106,6 +221,6 @@ async function startServer() {
 }
 
 startServer().catch((err) => {
-  console.error('Failed to start server:', err);
+  console.error('Failed to start server:', sanitizeErrorMessage(err));
   process.exit(1);
 });

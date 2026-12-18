@@ -1,7 +1,14 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
-import { db } from '../db.ts';
+import {
+  db,
+  ensureColumn,
+  ensureIndex,
+  indexExists,
+  testMysqlConnection,
+  withTransaction,
+} from '../db.ts';
 import { getSettingsMap } from '../domainHelpers.ts';
 
 export const STORAGE_DIR = path.resolve(process.cwd(), 'storage');
@@ -23,13 +30,8 @@ export interface MigrationDef {
   isDestructive: boolean;
   reversible: boolean;
   checksum: string;
-  up: () => void;
-  down?: () => void;
-}
-
-function columnExists(table: string, col: string): boolean {
-  const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
-  return cols.some((c) => c.name === col);
+  up: () => Promise<void> | void;
+  down?: () => Promise<void> | void;
 }
 
 export const MIGRATION_CATALOG: MigrationDef[] = [
@@ -39,7 +41,7 @@ export const MIGRATION_CATALOG: MigrationDef[] = [
     isDestructive: false,
     reversible: false,
     checksum: 'sha256:init-001',
-    up: () => {
+    up: async () => {
       // Core schema already ensured by initializeSchema()
     },
   },
@@ -49,7 +51,7 @@ export const MIGRATION_CATALOG: MigrationDef[] = [
     isDestructive: false,
     reversible: false,
     checksum: 'sha256:rbac-002',
-    up: () => {
+    up: async () => {
       // RBAC & sidebar ensured by ensureRbacAndSidebarSeeded()
     },
   },
@@ -59,10 +61,10 @@ export const MIGRATION_CATALOG: MigrationDef[] = [
     isDestructive: false,
     reversible: false,
     checksum: 'sha256:idx-003',
-    up: () => {
-      db.exec('CREATE INDEX IF NOT EXISTS idx_sessions_status ON class_sessions(session_status, session_date)');
-      db.exec('CREATE INDEX IF NOT EXISTS idx_session_topics_session ON session_topics(session_id, topic_id)');
-      db.exec('CREATE INDEX IF NOT EXISTS idx_batches_trainers ON batches(main_trainer_id, co_trainer_id, deleted_at)');
+    up: async () => {
+      await ensureIndex('class_sessions', 'idx_sessions_status', 'session_status, session_date');
+      await ensureIndex('session_topics', 'idx_session_topics_session', 'session_id, topic_id');
+      await ensureIndex('batches', 'idx_batches_trainers', 'main_trainer_id, co_trainer_id, deleted_at');
     },
   },
   {
@@ -71,7 +73,7 @@ export const MIGRATION_CATALOG: MigrationDef[] = [
     isDestructive: false,
     reversible: false,
     checksum: 'sha256:mig-004',
-    up: () => {
+    up: async () => {
       // schema_migrations and backup_snapshots created in initializeSchema()
     },
   },
@@ -81,29 +83,36 @@ export const MIGRATION_CATALOG: MigrationDef[] = [
     isDestructive: false,
     reversible: true,
     checksum: 'sha256:lang-idx-005',
-    up: () => {
-      if (!columnExists('courses', 'default_language')) {
-        db.exec("ALTER TABLE courses ADD COLUMN default_language TEXT NOT NULL DEFAULT 'English'");
-      }
-      db.exec('CREATE INDEX IF NOT EXISTS idx_audit_entity_created ON audit_logs(entity_type, created_at)');
+    up: async () => {
+      await ensureColumn('courses', 'default_language', "VARCHAR(60) NOT NULL DEFAULT 'English'");
+      await ensureIndex('audit_logs', 'idx_audit_entity_created', 'entity_type, created_at');
     },
-    down: () => {
-      // Safe non-destructive rollback: remove only the secondary index while keeping course language data intact
-      db.exec('DROP INDEX IF EXISTS idx_audit_entity_created');
+    down: async () => {
+      if (await indexExists('audit_logs', 'idx_audit_entity_created')) {
+        await db.execute('ALTER TABLE audit_logs DROP INDEX idx_audit_entity_created');
+      }
     },
   },
 ];
 
-export function ensureInstallLockIfSeeded(): void {
+export async function getLatestSchemaVersion(): Promise<string> {
+  const row = await db.queryOne<{ version: string }>(
+    "SELECT version FROM schema_migrations WHERE status = 'applied' ORDER BY version DESC LIMIT 1"
+  );
+  return row?.version || '2026_12_18_004';
+}
+
+export async function ensureInstallLockIfSeeded(): Promise<void> {
   if (!fs.existsSync(LOCK_FILE)) {
-    const usersCount = (db.prepare('SELECT COUNT(*) as c FROM users').get() as { c: number }).c;
+    const usersRow = await db.queryOne<{ c: number }>('SELECT COUNT(*) as c FROM users');
+    const usersCount = Number(usersRow?.c || 0);
     if (usersCount > 0) {
-      const settings = getSettingsMap();
+      const settings = await getSettingsMap();
       const payload = {
         installed: true,
         appName: String(settings.applicationName || 'codiLearn Training Management'),
         appUrl: String(settings.appUrl || 'https://trainer.codilearn.com'),
-        schemaVersion: getLatestSchemaVersion(),
+        schemaVersion: await getLatestSchemaVersion(),
         installedAt: new Date().toISOString(),
         lockHash: crypto.randomBytes(16).toString('hex'),
       };
@@ -112,8 +121,8 @@ export function ensureInstallLockIfSeeded(): void {
   }
 }
 
-export function getInstallLockInfo(): Record<string, unknown> | null {
-  ensureInstallLockIfSeeded();
+export async function getInstallLockInfo(): Promise<Record<string, unknown> | null> {
+  await ensureInstallLockIfSeeded();
   if (!fs.existsSync(LOCK_FILE)) return null;
   try {
     return JSON.parse(fs.readFileSync(LOCK_FILE, 'utf8')) as Record<string, unknown>;
@@ -122,30 +131,21 @@ export function getInstallLockInfo(): Record<string, unknown> | null {
   }
 }
 
-export function getLatestSchemaVersion(): string {
-  const row = db
-    .prepare("SELECT version FROM schema_migrations WHERE status = 'applied' ORDER BY version DESC LIMIT 1")
-    .get() as { version: string } | undefined;
-  return row?.version || '2026_12_18_004';
-}
-
-export function listMigrationsStatus() {
-  const dbRows = db
-    .prepare('SELECT * FROM schema_migrations ORDER BY version ASC')
-    .all() as Array<{
-      id: number;
-      version: string;
-      description: string;
-      checksum: string;
-      batch_no: number;
-      is_destructive: number;
-      reversible: number;
-      status: string;
-      error_message: string;
-      applied_by: string;
-      applied_at: string;
-      rolled_back_at: string | null;
-    }>;
+export async function listMigrationsStatus() {
+  const dbRows = await db.query<{
+    id: number;
+    version: string;
+    description: string;
+    checksum: string;
+    batch_no: number;
+    is_destructive: number;
+    reversible: number;
+    status: string;
+    error_message: string;
+    applied_by: string;
+    applied_at: string;
+    rolled_back_at: string | null;
+  }>('SELECT * FROM schema_migrations ORDER BY version ASC');
 
   const byVersion = new Map(dbRows.map((r) => [r.version, r]));
 
@@ -172,7 +172,7 @@ export function listMigrationsStatus() {
   const appliedCount = items.filter((i) => i.status === 'applied').length;
 
   return {
-    currentSchemaVersion: getLatestSchemaVersion(),
+    currentSchemaVersion: await getLatestSchemaVersion(),
     appliedCount,
     pendingCount,
     failedCount,
@@ -180,8 +180,8 @@ export function listMigrationsStatus() {
   };
 }
 
-export function applyPendingMigrations(actor: string, approveDestructive = false) {
-  const statusBefore = listMigrationsStatus();
+export async function applyPendingMigrations(actor: string, approveDestructive = false) {
+  const statusBefore = await listMigrationsStatus();
   const pendingDefs = MIGRATION_CATALOG.filter((def) => {
     const found = statusBefore.migrations.find((m) => m.version === def.version);
     return !found || found.status === 'pending' || found.status === 'rolled_back' || found.status === 'failed';
@@ -196,43 +196,42 @@ export function applyPendingMigrations(actor: string, approveDestructive = false
     if (!approveDestructive) {
       throw new Error('Destructive migration requires explicit administrator approval and a verified recent backup.');
     }
-    const recentBackup = db
-      .prepare("SELECT id FROM backup_snapshots WHERE created_at >= datetime('now', '-24 hours') LIMIT 1")
-      .get();
+    const recentBackup = await db.queryOne<{ id: number }>(
+      'SELECT id FROM backup_snapshots WHERE created_at >= DATE_SUB(NOW(), INTERVAL 24 HOUR) LIMIT 1'
+    );
     if (!recentBackup) {
       throw new Error('Create a backup snapshot before running destructive migrations.');
     }
   }
 
-  const maxBatch = (db.prepare('SELECT COALESCE(MAX(batch_no), 0) as b FROM schema_migrations').get() as { b: number }).b;
-  const nextBatch = maxBatch + 1;
+  const maxBatchRow = await db.queryOne<{ b: number }>('SELECT COALESCE(MAX(batch_no), 0) as b FROM schema_migrations');
+  const nextBatch = Number(maxBatchRow?.b || 0) + 1;
   const applied: string[] = [];
 
   for (const def of pendingDefs) {
     try {
-      const tx = db.transaction(() => {
-        def.up();
-        db.prepare(
-          `INSERT INTO schema_migrations (version, description, checksum, batch_no, is_destructive, reversible, status, error_message, applied_by, applied_at, rolled_back_at)
-           VALUES (?, ?, ?, ?, ?, ?, 'applied', '', ?, datetime('now'), NULL)
-           ON CONFLICT(version) DO UPDATE SET
-             batch_no = excluded.batch_no,
-             status = 'applied',
-             error_message = '',
-             applied_by = excluded.applied_by,
-             applied_at = datetime('now'),
-             rolled_back_at = NULL`
-        ).run(def.version, def.description, def.checksum, nextBatch, def.isDestructive ? 1 : 0, def.reversible ? 1 : 0, actor);
-      });
-      tx();
+      await def.up();
+      await db.execute(
+        `INSERT INTO schema_migrations (version, description, checksum, batch_no, is_destructive, reversible, status, error_message, applied_by, applied_at, rolled_back_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'applied', '', ?, NOW(), NULL)
+         ON DUPLICATE KEY UPDATE
+           batch_no = VALUES(batch_no),
+           status = 'applied',
+           error_message = '',
+           applied_by = VALUES(applied_by),
+           applied_at = NOW(),
+           rolled_back_at = NULL`,
+        [def.version, def.description, def.checksum, nextBatch, def.isDestructive ? 1 : 0, def.reversible ? 1 : 0, actor]
+      );
       applied.push(def.version);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Migration failed';
-      db.prepare(
+      await db.execute(
         `INSERT INTO schema_migrations (version, description, checksum, batch_no, is_destructive, reversible, status, error_message, applied_by)
          VALUES (?, ?, ?, ?, ?, ?, 'failed', ?, ?)
-         ON CONFLICT(version) DO UPDATE SET status = 'failed', error_message = excluded.error_message`
-      ).run(def.version, def.description, def.checksum, nextBatch, def.isDestructive ? 1 : 0, def.reversible ? 1 : 0, msg, actor);
+         ON DUPLICATE KEY UPDATE status = 'failed', error_message = VALUES(error_message)`,
+        [def.version, def.description, def.checksum, nextBatch, def.isDestructive ? 1 : 0, def.reversible ? 1 : 0, msg, actor]
+      );
       throw new Error(`Migration ${def.version} failed safely without data loss: ${msg}`);
     }
   }
@@ -240,7 +239,7 @@ export function applyPendingMigrations(actor: string, approveDestructive = false
   return { applied, skippedDestructive: [], message: `Applied ${applied.length} migration(s) cleanly.` };
 }
 
-export function rollbackMigration(version: string, actor: string) {
+export async function rollbackMigration(version: string, actor: string) {
   const def = MIGRATION_CATALOG.find((m) => m.version === version);
   if (!def) {
     throw new Error('Migration definition not found.');
@@ -248,20 +247,18 @@ export function rollbackMigration(version: string, actor: string) {
   if (!def.reversible || !def.down) {
     throw new Error(`Migration ${version} is baseline or non-reversible to protect historical data.`);
   }
-  const rec = db.prepare('SELECT status FROM schema_migrations WHERE version = ?').get(version) as { status: string } | undefined;
+  const rec = await db.queryOne<{ status: string }>('SELECT status FROM schema_migrations WHERE version = ?', [version]);
   if (!rec || rec.status !== 'applied') {
     throw new Error(`Migration ${version} is not currently applied.`);
   }
 
-  const tx = db.transaction(() => {
-    def.down!();
-    db.prepare(
-      `UPDATE schema_migrations
-       SET status = 'rolled_back', rolled_back_at = datetime('now'), error_message = '', applied_by = ?
-       WHERE version = ?`
-    ).run(actor, version);
-  });
-  tx();
+  await def.down();
+  await db.execute(
+    `UPDATE schema_migrations
+     SET status = 'rolled_back', rolled_back_at = NOW(), error_message = '', applied_by = ?
+     WHERE version = ?`,
+    [actor, version]
+  );
 
   return { version, status: 'rolled_back' };
 }
@@ -300,7 +297,7 @@ const BACKUP_TABLES = [
   'schema_migrations',
 ] as const;
 
-export function createBackupSnapshot(actor: string, backupType: 'manual' | 'pre_restore' | 'pre_migration' = 'manual') {
+export async function createBackupSnapshot(actor: string, backupType: 'manual' | 'pre_restore' | 'pre_migration' = 'manual') {
   const now = new Date();
   const pad = (n: number) => String(n).padStart(2, '0');
   const stamp = `${now.getUTCFullYear()}${pad(now.getUTCMonth() + 1)}${pad(now.getUTCDate())}-${pad(now.getUTCHours())}${pad(now.getUTCMinutes())}${pad(now.getUTCSeconds())}-${crypto.randomBytes(2).toString('hex')}`;
@@ -315,7 +312,7 @@ export function createBackupSnapshot(actor: string, backupType: 'manual' | 'pre_
 
   for (const tbl of BACKUP_TABLES) {
     try {
-      const rows = db.prepare(`SELECT * FROM ${tbl}`).all();
+      const rows = await db.query(`SELECT * FROM \`${tbl}\``);
       tables[tbl] = rows;
       summary[tbl] = rows.length;
     } catch {
@@ -324,7 +321,7 @@ export function createBackupSnapshot(actor: string, backupType: 'manual' | 'pre_
     }
   }
 
-  const schemaVersion = getLatestSchemaVersion();
+  const schemaVersion = await getLatestSchemaVersion();
   const payload = {
     app: 'codiLearn Training Management',
     schemaVersion,
@@ -339,10 +336,11 @@ export function createBackupSnapshot(actor: string, backupType: 'manual' | 'pre_
   fs.writeFileSync(targetPath, json, { mode: 0o640 });
   const sizeBytes = Buffer.byteLength(json, 'utf8');
 
-  db.prepare(
+  await db.execute(
     `INSERT INTO backup_snapshots (filename, backup_type, schema_version, size_bytes, record_summary_json, created_by)
-     VALUES (?, ?, ?, ?, ?, ?)`
-  ).run(filename, backupType, schemaVersion, sizeBytes, JSON.stringify(summary), actor);
+     VALUES (?, ?, ?, ?, ?, ?)`,
+    [filename, backupType, schemaVersion, sizeBytes, JSON.stringify(summary), actor]
+  );
 
   return {
     filename,
@@ -354,19 +352,17 @@ export function createBackupSnapshot(actor: string, backupType: 'manual' | 'pre_
   };
 }
 
-export function listBackupSnapshots() {
-  const rows = db
-    .prepare('SELECT * FROM backup_snapshots ORDER BY created_at DESC, id DESC LIMIT 50')
-    .all() as Array<{
-      id: number;
-      filename: string;
-      backup_type: string;
-      schema_version: string;
-      size_bytes: number;
-      record_summary_json: string;
-      created_by: string;
-      created_at: string;
-    }>;
+export async function listBackupSnapshots() {
+  const rows = await db.query<{
+    id: number;
+    filename: string;
+    backup_type: string;
+    schema_version: string;
+    size_bytes: number;
+    record_summary_json: string;
+    created_by: string;
+    created_at: string;
+  }>('SELECT * FROM backup_snapshots ORDER BY created_at DESC, id DESC LIMIT 50');
 
   return rows.map((r) => {
     const safeName = path.basename(r.filename);
@@ -404,7 +400,23 @@ export function resolveBackupFile(filename: string): string {
   return resolved;
 }
 
-export function restoreBackupSnapshot(filename: string, actor: string) {
+function normalizeRestoreCellValue(val: unknown, dataType: string, isNullable: boolean): unknown {
+  if (val === undefined || val === null) return null;
+  if (typeof val === 'string') {
+    if (val === '' && isNullable && (dataType === 'date' || dataType === 'datetime' || dataType === 'timestamp')) {
+      return null;
+    }
+    if ((dataType === 'datetime' || dataType === 'timestamp') && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/.test(val)) {
+      return val.slice(0, 19).replace('T', ' ');
+    }
+    if (dataType === 'date' && /^\d{4}-\d{2}-\d{2}T/.test(val)) {
+      return val.slice(0, 10);
+    }
+  }
+  return val;
+}
+
+export async function restoreBackupSnapshot(filename: string, actor: string) {
   const resolved = resolveBackupFile(filename);
   const raw = fs.readFileSync(resolved, 'utf8');
   const parsed = JSON.parse(raw) as { tables?: Record<string, Array<Record<string, unknown>>> };
@@ -413,33 +425,44 @@ export function restoreBackupSnapshot(filename: string, actor: string) {
   }
 
   // Always preserve current database state right before restore
-  const safety = createBackupSnapshot(actor, 'pre_restore');
+  const safety = await createBackupSnapshot(actor, 'pre_restore');
 
-  db.pragma('foreign_keys = OFF');
-  try {
-    const tx = db.transaction(() => {
+  await withTransaction(async (tx) => {
+    await tx.execute('SET FOREIGN_KEY_CHECKS = 0');
+    try {
       for (const tbl of [...BACKUP_TABLES].reverse()) {
         if (Array.isArray(parsed.tables![tbl])) {
-          db.prepare(`DELETE FROM ${tbl}`).run();
+          await tx.execute(`DELETE FROM \`${tbl}\``);
         }
       }
       for (const tbl of BACKUP_TABLES) {
         const rows = parsed.tables![tbl];
         if (!Array.isArray(rows) || rows.length === 0) continue;
-        const tableCols = (db.prepare(`PRAGMA table_info(${tbl})`).all() as Array<{ name: string }>).map((c) => c.name);
-        const cols = Object.keys(rows[0]).filter((c) => tableCols.includes(c));
+        const colRows = await tx.query<{ COLUMN_NAME: string; DATA_TYPE: string; IS_NULLABLE: string }>(
+          `SELECT COLUMN_NAME, DATA_TYPE, IS_NULLABLE
+           FROM INFORMATION_SCHEMA.COLUMNS
+           WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?`,
+          [tbl]
+        );
+        const colMeta = new Map(colRows.map((c) => [c.COLUMN_NAME, c]));
+        const cols = Object.keys(rows[0]).filter((c) => colMeta.has(c));
         if (cols.length === 0) continue;
+
+        const quotedCols = cols.map((c) => `\`${c}\``).join(',');
         const placeholders = cols.map(() => '?').join(',');
-        const stmt = db.prepare(`INSERT INTO ${tbl} (${cols.join(',')}) VALUES (${placeholders})`);
+        const sql = `INSERT INTO \`${tbl}\` (${quotedCols}) VALUES (${placeholders})`;
         for (const row of rows) {
-          stmt.run(...cols.map((c) => (row[c] === undefined ? null : row[c])));
+          const vals = cols.map((c) => {
+            const meta = colMeta.get(c)!;
+            return normalizeRestoreCellValue(row[c], meta.DATA_TYPE.toLowerCase(), meta.IS_NULLABLE === 'YES');
+          });
+          await tx.execute(sql, vals);
         }
       }
-    });
-    tx();
-  } finally {
-    db.pragma('foreign_keys = ON');
-  }
+    } finally {
+      await tx.execute('SET FOREIGN_KEY_CHECKS = 1');
+    }
+  });
 
   return { restoredFrom: path.basename(resolved), safetyBackup: safety.filename };
 }
@@ -454,21 +477,17 @@ function checkDirWritable(dir: string): { writable: boolean; exists: boolean; er
   }
 }
 
-export function runDiagnostics(requestInfo: { protocol: string; host: string }) {
-  const settings = getSettingsMap();
-  const lockInfo = getInstallLockInfo();
-  const migStatus = listMigrationsStatus();
+export async function runDiagnostics(requestInfo: { protocol: string; host: string }) {
+  const settings = await getSettingsMap();
+  const lockInfo = await getInstallLockInfo();
+  const migStatus = await listMigrationsStatus();
 
-  let dbConnected = false;
-  let dbVersion = 'SQLite (Local Preview) · Hostinger Target: MySQL 8.0+';
-  let dbError = '';
-  try {
-    const row = db.prepare('SELECT sqlite_version() as v').get() as { v: string };
-    dbConnected = true;
-    dbVersion = `SQLite ${row.v} (Preview) · Hostinger Target: MySQL 8.0 / MariaDB`;
-  } catch (err: unknown) {
-    dbError = err instanceof Error ? err.message : 'Database connection failed';
-  }
+  const connStatus = await testMysqlConnection();
+  const dbConnected = connStatus.connected;
+  const dbVersion = connStatus.connected
+    ? `MySQL ${connStatus.version || '8.0'} (mysql2 pool active)`
+    : 'MySQL connection failed';
+  const dbError = connStatus.error || 'Database connection failed';
 
   const uploadsCheck = checkDirWritable(UPLOADS_DIR);
   const photosCheck = checkDirWritable(PHOTOS_DIR);
@@ -481,17 +500,17 @@ export function runDiagnostics(requestInfo: { protocol: string; host: string }) 
   const checks = [
     {
       key: 'runtime_php',
-      label: 'Runtime & PHP 8.2+ Target Package',
+      label: 'Runtime & Hostinger Target Stack',
       status: 'pass',
-      detail: `Preview Node ${process.version} · Hostinger package targets PHP 8.2+ / PDO MySQL`,
-      solution: 'In Hostinger hPanel -> Advanced -> PHP Configuration, verify PHP 8.2 or 8.3 is active.',
+      detail: `Node ${process.version} (mysql2) · Hostinger PHP 8.2+ / MySQL package supported`,
+      solution: 'In Hostinger hPanel -> Node.js / PHP Configuration, verify Node 20+ or PHP 8.2+ is active.',
     },
     {
       key: 'database_connection',
-      label: 'Database Connection',
+      label: 'MySQL Database Connection',
       status: dbConnected ? 'pass' : 'fail',
       detail: dbConnected ? dbVersion : dbError,
-      solution: dbConnected ? '' : 'Verify database credentials in external db.local.php or environment variables.',
+      solution: dbConnected ? '' : 'Verify MYSQL_HOST, MYSQL_PORT, MYSQL_DATABASE, MYSQL_USER, and MYSQL_PASSWORD environment variables.',
     },
     {
       key: 'schema_version',
@@ -502,10 +521,10 @@ export function runDiagnostics(requestInfo: { protocol: string; host: string }) 
     },
     {
       key: 'required_extensions',
-      label: 'Required Extensions',
+      label: 'Required Drivers & Extensions',
       status: 'pass',
-      detail: 'Node better-sqlite3 & JSZip active; PHP installer enforces pdo, pdo_mysql, mbstring, openssl, json, fileinfo, zip',
-      solution: 'All required PHP extensions are enabled by default on Hostinger Business PHP 8.2+.',
+      detail: 'Node mysql2 & JSZip active; Hostinger PHP package supports pdo, pdo_mysql, mbstring, openssl, json, fileinfo, zip',
+      solution: 'All required Node & PHP MySQL drivers are configured.',
     },
     {
       key: 'upload_permissions',
@@ -540,7 +559,7 @@ export function runDiagnostics(requestInfo: { protocol: string; host: string }) 
       label: 'API Connectivity',
       status: 'pass',
       detail: `Server API responsive on ${requestInfo.host || 'localhost:3000'} (/api/health)`,
-      solution: 'Verify mod_rewrite is enabled in Hostinger Apache .htaccess if routes return 404.',
+      solution: 'Verify mod_rewrite / reverse proxy rules if API routes return 404.',
     },
     {
       key: 'install_lock',
