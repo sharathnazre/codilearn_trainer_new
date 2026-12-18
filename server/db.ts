@@ -1,6 +1,21 @@
 import crypto from 'crypto';
 import type { NextFunction, Request, RequestHandler, Response } from 'express';
 import mysql, { type Pool, type PoolConnection, type ResultSetHeader, type RowDataPacket } from 'mysql2/promise';
+import {
+  getMysqlEnvStatus,
+  validateMysqlEnv,
+  type EnvVarPresence,
+  type MysqlEnvStatus,
+  type MysqlEnvValidation,
+} from './env.ts';
+
+export {
+  getMysqlEnvStatus,
+  validateMysqlEnv,
+  type EnvVarPresence,
+  type MysqlEnvStatus,
+  type MysqlEnvValidation,
+};
 
 export interface DbExecuteResult {
   insertId: number;
@@ -21,16 +36,6 @@ export type MysqlErrorCode =
   | 'ENOTFOUND'
   | 'MISSING_ENV_VARIABLE'
   | 'UNKNOWN_DATABASE_ERROR';
-
-export type EnvVarPresence = 'configured' | 'missing';
-
-export interface MysqlEnvStatus {
-  MYSQL_HOST: EnvVarPresence;
-  MYSQL_PORT: EnvVarPresence;
-  MYSQL_DATABASE: EnvVarPresence;
-  MYSQL_USER: EnvVarPresence;
-  MYSQL_PASSWORD: EnvVarPresence;
-}
 
 export interface MysqlMigrationStatusSummary {
   initialized: boolean;
@@ -59,24 +64,9 @@ export interface MySqlConfigSummary {
   configured: boolean;
 }
 
-export function getMysqlEnvStatus(): MysqlEnvStatus {
-  return {
-    MYSQL_HOST: process.env.MYSQL_HOST?.trim() ? 'configured' : 'missing',
-    MYSQL_PORT: process.env.MYSQL_PORT?.trim() ? 'configured' : 'missing',
-    MYSQL_DATABASE: process.env.MYSQL_DATABASE?.trim() ? 'configured' : 'missing',
-    MYSQL_USER: process.env.MYSQL_USER?.trim() ? 'configured' : 'missing',
-    MYSQL_PASSWORD: process.env.MYSQL_PASSWORD && process.env.MYSQL_PASSWORD.length > 0 ? 'configured' : 'missing',
-  };
-}
-
-function getUnexpectedLegacyDbEnvNames(): string[] {
-  return ['DB_HOST', 'DB_PORT', 'DB_NAME', 'DB_USER', 'DB_PASSWORD'].filter((key) =>
-    Boolean(process.env[key]?.trim())
-  );
-}
-
 function readMysqlConfig() {
-  const host = (process.env.MYSQL_HOST || 'localhost').trim();
+  const isProd = process.env.NODE_ENV === 'production';
+  const host = (process.env.MYSQL_HOST || (isProd ? '' : 'localhost')).trim();
   const port = Number(process.env.MYSQL_PORT || 3306);
   const database = (process.env.MYSQL_DATABASE || '').trim();
   const user = (process.env.MYSQL_USER || '').trim();
@@ -97,13 +87,13 @@ function readMysqlConfig() {
 
 export function getMysqlConfigSummary(): MySqlConfigSummary {
   const cfg = readMysqlConfig();
-  const envStatus = getMysqlEnvStatus();
+  const validation = validateMysqlEnv();
   return {
     host: cfg.host,
     port: cfg.port,
     database: cfg.database,
     user: cfg.user,
-    configured: envStatus.MYSQL_DATABASE === 'configured' && envStatus.MYSQL_USER === 'configured',
+    configured: validation.valid,
   };
 }
 
@@ -273,21 +263,22 @@ export async function withTransaction<T>(fn: (tx: DbClient) => Promise<T>): Prom
 }
 
 export async function testMysqlConnection(): Promise<MysqlHealthCheckResult> {
-  const envStatus = getMysqlEnvStatus();
-  const missingRequired = (['MYSQL_DATABASE', 'MYSQL_USER'] as const).filter(
-    (key) => envStatus[key] === 'missing'
-  );
+  const validation = validateMysqlEnv();
 
-  if (missingRequired.length > 0) {
-    const allMissing = (
-      ['MYSQL_HOST', 'MYSQL_PORT', 'MYSQL_DATABASE', 'MYSQL_USER', 'MYSQL_PASSWORD'] as const
-    ).filter((key) => envStatus[key] === 'missing');
-    const legacyNames = getUnexpectedLegacyDbEnvNames();
+  if (!validation.valid) {
     const legacyNote =
-      legacyNames.length > 0
-        ? `; found ${legacyNames.join(', ')} which are ignored by Node — configure MYSQL_* variables instead`
+      validation.legacyDbVarsDetected.length > 0
+        ? `; found ${validation.legacyDbVarsDetected.join(', ')} which are ignored by Node — configure MYSQL_* variables instead`
         : '';
-    const msg = `Missing MySQL environment variable(s): ${allMissing.join(', ')}${legacyNote}`;
+    const invalidNote =
+      validation.invalidFields.length > 0
+        ? `; invalid value for ${validation.invalidFields.join(', ')}`
+        : '';
+    const missingList =
+      validation.missingRequired.length > 0
+        ? `Missing MySQL environment variable(s): ${validation.missingRequired.join(', ')}`
+        : 'Invalid MySQL environment configuration';
+    const msg = `${missingList}${invalidNote}${legacyNote}`;
     lastDbError = msg;
     return {
       connected: false,
@@ -309,6 +300,17 @@ export async function testMysqlConnection(): Promise<MysqlHealthCheckResult> {
       const meta = (metaRows[0] as { selected_database?: string | null; version?: string } | undefined) || {};
       const version = String(meta.version || 'MySQL');
       const selectedDatabase = meta.selected_database ? String(meta.selected_database) : null;
+
+      if (!selectedDatabase) {
+        const msg = 'Connected to MySQL server, but no target database was selected (verify MYSQL_DATABASE)';
+        lastDbError = msg;
+        return {
+          connected: false,
+          errorCode: 'ER_BAD_DB_ERROR',
+          message: msg,
+          error: msg,
+        };
+      }
 
       let migrationStatus: MysqlMigrationStatusSummary = {
         initialized: false,

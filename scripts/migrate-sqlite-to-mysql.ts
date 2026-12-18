@@ -1,4 +1,4 @@
-import 'dotenv/config';
+import '../server/env.ts';
 import fs from 'fs';
 import path from 'path';
 import { closePool, db, initializeSchema, testMysqlConnection, withTransaction } from '../server/db.ts';

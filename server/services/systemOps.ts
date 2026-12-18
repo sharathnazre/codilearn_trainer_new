@@ -239,6 +239,67 @@ export async function applyPendingMigrations(actor: string, approveDestructive =
   return { applied, skippedDestructive: [], message: `Applied ${applied.length} migration(s) cleanly.` };
 }
 
+export async function applyPendingNonDestructiveMigrations(actor = 'system_startup') {
+  const statusBefore = await listMigrationsStatus();
+  const pendingSafeDefs = MIGRATION_CATALOG.filter((def) => {
+    if (def.isDestructive) return false;
+    const found = statusBefore.migrations.find((m) => m.version === def.version);
+    return !found || found.status === 'pending' || found.status === 'rolled_back';
+  });
+
+  const skippedDestructive = MIGRATION_CATALOG.filter((def) => {
+    if (!def.isDestructive) return false;
+    const found = statusBefore.migrations.find((m) => m.version === def.version);
+    return !found || found.status === 'pending';
+  }).map((d) => d.version);
+
+  if (pendingSafeDefs.length === 0) {
+    return {
+      applied: [] as string[],
+      skippedDestructive,
+      currentSchemaVersion: statusBefore.currentSchemaVersion,
+    };
+  }
+
+  const maxBatchRow = await db.queryOne<{ b: number }>('SELECT COALESCE(MAX(batch_no), 0) as b FROM schema_migrations');
+  const nextBatch = Number(maxBatchRow?.b || 0) + 1;
+  const applied: string[] = [];
+
+  for (const def of pendingSafeDefs) {
+    try {
+      await def.up();
+      await db.execute(
+        `INSERT INTO schema_migrations (version, description, checksum, batch_no, is_destructive, reversible, status, error_message, applied_by, applied_at, rolled_back_at)
+         VALUES (?, ?, ?, ?, 0, ?, 'applied', '', ?, NOW(), NULL)
+         ON DUPLICATE KEY UPDATE
+           batch_no = VALUES(batch_no),
+           status = 'applied',
+           error_message = '',
+           applied_by = VALUES(applied_by),
+           applied_at = NOW(),
+           rolled_back_at = NULL`,
+        [def.version, def.description, def.checksum, nextBatch, def.reversible ? 1 : 0, actor]
+      );
+      applied.push(def.version);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Migration failed';
+      await db.execute(
+        `INSERT INTO schema_migrations (version, description, checksum, batch_no, is_destructive, reversible, status, error_message, applied_by)
+         VALUES (?, ?, ?, ?, 0, ?, 'failed', ?, ?)
+         ON DUPLICATE KEY UPDATE status = 'failed', error_message = VALUES(error_message)`,
+        [def.version, def.description, def.checksum, nextBatch, def.reversible ? 1 : 0, msg, actor]
+      );
+      throw new Error(`Startup non-destructive migration ${def.version} failed safely: ${msg}`);
+    }
+  }
+
+  return {
+    applied,
+    skippedDestructive,
+    currentSchemaVersion: await getLatestSchemaVersion(),
+  };
+}
+
 export async function rollbackMigration(version: string, actor: string) {
   const def = MIGRATION_CATALOG.find((m) => m.version === version);
   if (!def) {

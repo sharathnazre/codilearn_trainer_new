@@ -1,4 +1,4 @@
-import 'dotenv/config';
+import './server/env.ts';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import fs from 'fs';
 import http from 'http';
@@ -7,11 +7,11 @@ import {
   classifyMysqlError,
   closePool,
   getLastDatabaseError,
-  getMysqlEnvStatus,
   initializeSchema,
   isDatabaseReady,
   setDatabaseStatus,
   testMysqlConnection,
+  validateMysqlEnv,
 } from './server/db.ts';
 import { ensureRbacAndSidebarSeeded, seedDatabaseIfEmpty } from './server/seed.ts';
 import { importLegacyExportIfTargetEmpty } from './scripts/migrate-sqlite-to-mysql.ts';
@@ -21,7 +21,7 @@ import batchRoutes from './server/routes/batchRoutes.ts';
 import curriculumStaffRoutes from './server/routes/curriculumStaffRoutes.ts';
 import sessionProgressRoutes from './server/routes/sessionProgressRoutes.ts';
 import systemRoutes from './server/routes/systemRoutes.ts';
-import { ensureInstallLockIfSeeded } from './server/services/systemOps.ts';
+import { applyPendingNonDestructiveMigrations, ensureInstallLockIfSeeded } from './server/services/systemOps.ts';
 
 function readCliArg(name: string): string | undefined {
   const args = process.argv.slice(2);
@@ -73,9 +73,12 @@ async function ensureDatabaseInitialized(): Promise<boolean> {
       await importLegacyExportIfTargetEmpty();
       await seedDatabaseIfEmpty();
       await ensureRbacAndSidebarSeeded();
+      const migResult = await applyPendingNonDestructiveMigrations('system_startup');
       await ensureInstallLockIfSeeded();
       setDatabaseStatus(true, null);
-      console.log(`[codiLearn DB] Connected to MySQL (${conn.version || 'MySQL'}) and verified schema.`);
+      console.log(
+        `[codiLearn DB] Connected to MySQL (${conn.version || 'MySQL'}, schema=${migResult.currentSchemaVersion}, appliedOnBoot=${migResult.applied.length}).`
+      );
       return true;
     } catch (err) {
       const classified = classifyMysqlError(err);
@@ -95,10 +98,16 @@ async function ensureDatabaseInitialized(): Promise<boolean> {
 
 async function startServer() {
   const appVersion = readAppVersion();
-  const envStatus = getMysqlEnvStatus();
+  const validation = validateMysqlEnv();
+  const envStatus = validation.envStatus;
   console.info(
-    `[codiLearn DB] Startup MySQL env status: MYSQL_HOST=${envStatus.MYSQL_HOST}, MYSQL_PORT=${envStatus.MYSQL_PORT}, MYSQL_DATABASE=${envStatus.MYSQL_DATABASE}, MYSQL_USER=${envStatus.MYSQL_USER}, MYSQL_PASSWORD=${envStatus.MYSQL_PASSWORD}`
+    `[codiLearn DB] Startup MySQL env status (${validation.isProduction ? 'production' : 'development'}): MYSQL_HOST=${envStatus.MYSQL_HOST}, MYSQL_PORT=${envStatus.MYSQL_PORT}, MYSQL_DATABASE=${envStatus.MYSQL_DATABASE}, MYSQL_USER=${envStatus.MYSQL_USER}, MYSQL_PASSWORD=${envStatus.MYSQL_PASSWORD}`
   );
+  if (!validation.valid && validation.missingRequired.length > 0) {
+    console.warn(
+      `[codiLearn DB] Missing required MySQL environment variable(s): ${validation.missingRequired.join(', ')}`
+    );
+  }
 
   // Attempt MySQL initialization at startup without crashing HTTP boot if MySQL is temporarily unavailable
   await ensureDatabaseInitialized();
@@ -202,8 +211,14 @@ async function startServer() {
 
   let viteServer: { close: () => Promise<void> } | null = null;
 
-  if (process.env.NODE_ENV === 'production') {
-    const distDir = path.resolve(process.cwd(), 'dist');
+  const distDir = path.resolve(process.cwd(), 'dist');
+  const isCompiledBundle =
+    import.meta.url.endsWith('/dist/server.js') || import.meta.url.endsWith('\\dist\\server.js');
+  const serveBuiltAssets =
+    process.env.NODE_ENV === 'production' ||
+    (isCompiledBundle && fs.existsSync(path.join(distDir, 'index.html')));
+
+  if (serveBuiltAssets) {
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
