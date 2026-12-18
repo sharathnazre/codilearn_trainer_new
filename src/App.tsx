@@ -18,6 +18,7 @@ import {
   SidebarConfigView,
   UserManagementView,
 } from './components/SettingsViews';
+import { SystemOpsView } from './components/SystemOpsView';
 import type { AppView, AuthUser, ToastMessage } from './types';
 
 export default function App() {
@@ -178,6 +179,10 @@ export default function App() {
 
         {(activeView === 'settings-app' || activeView === 'settings') && (
           <AppSettingsView onToast={pushToast} />
+        )}
+
+        {activeView === 'settings-system' && (
+          <SystemOpsView onToast={pushToast} />
         )}
       </LayoutShell>
 

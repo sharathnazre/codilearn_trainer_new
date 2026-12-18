@@ -11,6 +11,8 @@ import learnerRoutes from './server/routes/learnerRoutes.ts';
 import batchRoutes from './server/routes/batchRoutes.ts';
 import curriculumStaffRoutes from './server/routes/curriculumStaffRoutes.ts';
 import sessionProgressRoutes from './server/routes/sessionProgressRoutes.ts';
+import systemRoutes from './server/routes/systemRoutes.ts';
+import { ensureInstallLockIfSeeded } from './server/services/systemOps.ts';
 
 function readCliArg(name: string): string | undefined {
   const args = process.argv.slice(2);
@@ -26,6 +28,7 @@ async function startServer() {
   initializeSchema();
   seedDatabaseIfEmpty();
   ensureRbacAndSidebarSeeded();
+  ensureInstallLockIfSeeded();
 
   const app = express();
   const httpServer = http.createServer(app);
@@ -44,6 +47,7 @@ async function startServer() {
   app.use('/api/batches', batchRoutes);
   app.use('/api', curriculumStaffRoutes);
   app.use('/api', sessionProgressRoutes);
+  app.use('/api/system', systemRoutes);
 
   app.get('/api/health', (_req, res) => {
     res.json({ status: 'ok', app: 'codiLearn Training Management System' });

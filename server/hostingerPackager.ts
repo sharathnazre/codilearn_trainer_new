@@ -1,4 +1,7 @@
 import JSZip from 'jszip';
+import { installerServicePhpTemplate, pathsPhpTemplate } from './hostinger/installerTemplates.ts';
+import { diagnosticsAndBackupServicePhpTemplate, migrationServicePhpTemplate } from './hostinger/systemServicesTemplates.ts';
+import { gitignoreHostingerTemplate, installWizardPhpTemplate, systemViewsPhpTemplates } from './hostinger/wizardViewTemplates.ts';
 
 export interface HostingerFileEntry {
   path: string;
@@ -537,22 +540,43 @@ CREATE TABLE IF NOT EXISTS learner_remarks (
   CONSTRAINT fk_lr_learner FOREIGN KEY (learner_id) REFERENCES learners(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+CREATE TABLE IF NOT EXISTS schema_migrations (
+  id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  version VARCHAR(60) NOT NULL UNIQUE,
+  description VARCHAR(255) NOT NULL,
+  checksum VARCHAR(120) NOT NULL,
+  batch_no INT UNSIGNED NOT NULL DEFAULT 1,
+  is_destructive TINYINT(1) NOT NULL DEFAULT 0,
+  reversible TINYINT(1) NOT NULL DEFAULT 0,
+  status ENUM('applied','failed','rolled_back') NOT NULL DEFAULT 'applied',
+  error_message TEXT NULL,
+  applied_by VARCHAR(150) NULL,
+  applied_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  rolled_back_at DATETIME NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS backup_snapshots (
+  id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  filename VARCHAR(190) NOT NULL UNIQUE,
+  backup_type VARCHAR(40) NOT NULL DEFAULT 'manual',
+  schema_version VARCHAR(60) NOT NULL,
+  size_bytes INT UNSIGNED NOT NULL DEFAULT 0,
+  record_summary_json JSON NOT NULL,
+  created_by VARCHAR(150) NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 SET FOREIGN_KEY_CHECKS = 1;
 `;
 
-  const seedSql = `-- codiLearn Initial Seed SQL
+  const seedSql = `-- codiLearn Initial Seed SQL (Super Admin account is created securely during Step 4 of /install/ — zero default passwords)
 INSERT INTO user_roles (role_key, display_name, is_system, permissions_json) VALUES
-  ('admin', 'Admin', 1, '["*"]'),
+  ('admin', 'Super Admin', 1, '["*"]'),
   ('main_trainer', 'Main Trainer', 1, '["batches:assigned","sessions:manage","attendance:manage","progress:manage"]'),
   ('co_trainer', 'Co-Trainer', 1, '["batches:assigned","sessions:participate","topics:co_teach"]'),
   ('mentor', 'Mentor', 1, '["learners:assigned","followups:manage"]'),
   ('student', 'Student / Learner', 1, '["self:read"]')
 ON DUPLICATE KEY UPDATE display_name = VALUES(display_name);
-
-INSERT INTO users (email, username, password_hash, full_name, role_id, is_active)
-SELECT 'admin@codilearn.com', 'admin', '$2y$12$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2.uheWG/igi', 'Ananya Rao', id, 1
-FROM user_roles WHERE role_key = 'admin'
-ON DUPLICATE KEY UPDATE full_name = VALUES(full_name);
 
 INSERT INTO sidebar_items (item_key, label, group_name, view_key, module_key, icon_name, sort_order, is_enabled, visible_roles_json, is_default) VALUES
   ('dashboard', 'Dashboard', 'MAIN', 'dashboard', 'dashboard', 'LayoutDashboard', 1, 1, '["admin","main_trainer","co_trainer","mentor","student"]', 1),
@@ -567,14 +591,16 @@ INSERT INTO sidebar_items (item_key, label, group_name, view_key, module_key, ic
   ('settings-users', 'User Management', 'SETTINGS', 'settings-users', 'settings', 'Users', 10, 1, '["admin"]', 1),
   ('settings-access', 'Access Control', 'SETTINGS', 'settings-access', 'settings', 'ShieldCheck', 11, 1, '["admin"]', 1),
   ('settings-sidebar', 'Sidebar Configuration', 'SETTINGS', 'settings-sidebar', 'settings', 'PanelLeft', 12, 1, '["admin"]', 1),
-  ('settings-app', 'Application Settings', 'SETTINGS', 'settings-app', 'settings', 'Settings', 13, 1, '["admin"]', 1)
+  ('settings-app', 'Application Settings', 'SETTINGS', 'settings-app', 'settings', 'Settings', 13, 1, '["admin"]', 1),
+  ('settings-system', 'Installer & Migrations', 'SETTINGS', 'settings-system', 'settings', 'Database', 14, 1, '["admin"]', 1)
 ON DUPLICATE KEY UPDATE label = VALUES(label);
 
 INSERT INTO application_settings (setting_key, setting_value_json) VALUES
-  ('instituteName', '"codiLearn Academy"'),
-  ('applicationName', '"codiLearn Training Management System"'),
+  ('instituteName', '"codiLearn Training Management"'),
+  ('applicationName', '"codiLearn Training Management"'),
   ('appUrl', '"https://trainer.codilearn.com"'),
   ('timeZone', '"Asia/Kolkata"'),
+  ('defaultLanguage', '"English"'),
   ('attendanceThreshold', '75'),
   ('lowProgressThreshold', '50')
 ON DUPLICATE KEY UPDATE setting_value_json = VALUES(setting_value_json);
@@ -583,15 +609,25 @@ ON DUPLICATE KEY UPDATE setting_value_json = VALUES(setting_value_json);
   const configPhp = `<?php
 declare(strict_types=1);
 
+require_once __DIR__ . '/paths.php';
+
 // Production error safety for Hostinger Business
 ini_set('display_errors', '0');
 ini_set('log_errors', '1');
-ini_set('error_log', dirname(__DIR__, 2) . '/storage/logs/php_errors.log');
+ini_set('error_log', CODILEARN_LOGS_DIR . '/php_errors.log');
 
-define('APP_NAME', 'codiLearn Training Management System');
-define('APP_URL', getenv('CODILEARN_APP_URL') ?: 'https://trainer.codilearn.com');
-define('APP_ENV', getenv('CODILEARN_ENV') ?: 'production');
+$loadedLocalConfig = file_exists(CODILEARN_DB_CONFIG_FILE) ? (require CODILEARN_DB_CONFIG_FILE) : [];
+if (!is_array($loadedLocalConfig)) {
+    $loadedLocalConfig = [];
+}
+
+define('APP_NAME', (string)(getenv('CODILEARN_APP_NAME') ?: ($loadedLocalConfig['app_name'] ?? 'codiLearn Training Management')));
+define('APP_URL', rtrim((string)(getenv('CODILEARN_APP_URL') ?: ($loadedLocalConfig['app_url'] ?? 'https://trainer.codilearn.com')), '/'));
+define('APP_ENV', (string)(getenv('CODILEARN_ENV') ?: 'production'));
+define('APP_TIMEZONE', (string)($loadedLocalConfig['timezone'] ?? 'Asia/Kolkata'));
 define('SESSION_TIMEOUT_SECONDS', 28800);
+
+date_default_timezone_set(APP_TIMEZONE ?: 'Asia/Kolkata');
 
 // Configure secure session cookies
 if (session_status() === PHP_SESSION_NONE) {
@@ -625,16 +661,27 @@ function e(?string $value): string {
   const databasePhp = `<?php
 declare(strict_types=1);
 
+require_once __DIR__ . '/paths.php';
+
 function get_db(): PDO {
     static $pdo = null;
     if ($pdo instanceof PDO) {
         return $pdo;
     }
 
-    $host = getenv('DB_HOST') ?: 'localhost';
-    $dbName = getenv('DB_NAME') ?: 'u000000_codilearn';
-    $user = getenv('DB_USER') ?: 'u000000_admin';
-    $pass = getenv('DB_PASS') ?: '';
+    $cfg = file_exists(CODILEARN_DB_CONFIG_FILE) ? (require CODILEARN_DB_CONFIG_FILE) : [];
+    if (!is_array($cfg)) {
+        $cfg = [];
+    }
+
+    $host = (string)(getenv('DB_HOST') ?: ($cfg['db_host'] ?? 'localhost'));
+    $dbName = (string)(getenv('DB_NAME') ?: ($cfg['db_name'] ?? ''));
+    $user = (string)(getenv('DB_USER') ?: ($cfg['db_user'] ?? ''));
+    $pass = (string)(getenv('DB_PASS') ?: ($cfg['db_pass'] ?? ''));
+
+    if ($dbName === '' || $user === '') {
+        throw new RuntimeException('Database is not configured. Complete /install/ first.');
+    }
 
     $dsn = "mysql:host={$host};dbname={$dbName};charset=utf8mb4";
     $pdo = new PDO($dsn, $user, $pass, [
@@ -1050,6 +1097,16 @@ class SessionModel {
   const indexPhp = `<?php
 declare(strict_types=1);
 
+require_once dirname(__DIR__) . '/app/config/paths.php';
+require_once dirname(__DIR__) . '/app/services/InstallerService.php';
+
+// First-visit automatic installer redirect when not installed yet
+if (!InstallerService::isInstalled()) {
+    $base = rtrim(dirname((string)($_SERVER['SCRIPT_NAME'] ?? '/index.php')), '/');
+    header('Location: ' . ($base === '' ? '' : $base) . '/install/');
+    exit;
+}
+
 require_once dirname(__DIR__) . '/app/config/config.php';
 require_once dirname(__DIR__) . '/app/config/database.php';
 require_once dirname(__DIR__) . '/app/middleware/AuthMiddleware.php';
@@ -1057,8 +1114,24 @@ require_once dirname(__DIR__) . '/app/models/LearnerModel.php';
 require_once dirname(__DIR__) . '/app/models/BatchModel.php';
 require_once dirname(__DIR__) . '/app/models/SessionModel.php';
 require_once dirname(__DIR__) . '/app/models/CurriculumModel.php';
+require_once dirname(__DIR__) . '/app/services/MigrationService.php';
+require_once dirname(__DIR__) . '/app/services/DiagnosticsService.php';
+require_once dirname(__DIR__) . '/app/services/BackupService.php';
 
 $route = $_GET['route'] ?? 'dashboard';
+if ($route === 'api-health') {
+    header('Content-Type: application/json');
+    try {
+        $pdo = get_db();
+        $mig = MigrationService::getStatus($pdo);
+        echo json_encode(['status' => 'ok', 'schemaVersion' => $mig['currentSchemaVersion'], 'installed' => true]);
+    } catch (Throwable $e) {
+        http_response_code(500);
+        echo json_encode(['status' => 'error', 'error' => 'Database unavailable']);
+    }
+    exit;
+}
+
 $pdo = get_db();
 
 if ($route === 'login' && $_SERVER['REQUEST_METHOD'] === 'POST') {
@@ -1162,6 +1235,70 @@ if ($route === 'attendance') {
     exit;
 }
 
+if ($route === 'migrations') {
+    $user = require_roles(['admin']);
+    if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+        if (!verify_csrf($_POST['_csrf'] ?? null)) {
+            http_response_code(400);
+            exit('Invalid CSRF token');
+        }
+        try {
+            $act = (string)($_POST['action'] ?? '');
+            if ($act === 'apply') {
+                $res = MigrationService::applyPending($pdo, (string)$user['email'], !empty($_POST['approve_destructive']));
+                $success = $res['message'];
+            } elseif ($act === 'rollback') {
+                MigrationService::rollback($pdo, (string)($_POST['version'] ?? ''), (string)$user['email']);
+                $success = 'Migration rolled back safely.';
+            }
+        } catch (Throwable $e) {
+            $error = $e->getMessage();
+        }
+    }
+    $migStatus = MigrationService::getStatus($pdo);
+    require dirname(__DIR__) . '/app/views/system/migrations.php';
+    exit;
+}
+
+if ($route === 'diagnostics') {
+    $user = require_roles(['admin']);
+    $checks = DiagnosticsService::run($pdo);
+    require dirname(__DIR__) . '/app/views/system/diagnostics.php';
+    exit;
+}
+
+if ($route === 'backups') {
+    $user = require_roles(['admin']);
+    if (!empty($_GET['download'])) {
+        $filePath = BackupService::resolveBackupPath((string)$_GET['download']);
+        header('Content-Type: application/json');
+        header('Content-Disposition: attachment; filename="' . basename($filePath) . '"');
+        readfile($filePath);
+        exit;
+    }
+    if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+        if (!verify_csrf($_POST['_csrf'] ?? null)) {
+            http_response_code(400);
+            exit('Invalid CSRF token');
+        }
+        try {
+            $act = (string)($_POST['action'] ?? '');
+            if ($act === 'create') {
+                $b = BackupService::createSnapshot($pdo, (string)$user['email']);
+                $success = 'Created backup ' . $b['filename'];
+            } elseif ($act === 'restore') {
+                $res = BackupService::restoreSnapshot($pdo, (string)($_POST['filename'] ?? ''), (string)$user['email']);
+                $success = 'Restored ' . $res['restored'] . ' (safety snapshot: ' . $res['safety_backup'] . ').';
+            }
+        } catch (Throwable $e) {
+            $error = $e->getMessage();
+        }
+    }
+    $snapshots = BackupService::listSnapshots($pdo);
+    require dirname(__DIR__) . '/app/views/system/backups.php';
+    exit;
+}
+
 $user = current_user();
 if (!$user && $route !== 'login') {
     header('Location: ' . APP_URL . '/?route=login');
@@ -1181,16 +1318,21 @@ RewriteRule ^ https://%{HTTP_HOST}%{REQUEST_URI} [L,R=301]
 Options -Indexes
 
 # Block direct access to config, app, database, and storage directories if nested
-RewriteRule ^(app|database|storage)/ - [F,L]
+RewriteRule ^(app|database|storage|codilearn_persistent_data)/ - [F,L]
 
-# Route clean URLs to index.php
+# Allow /install/ direct directory when present, otherwise route clean URLs to index.php
+RewriteCond %{REQUEST_URI} !^/install/
 RewriteCond %{REQUEST_FILENAME} !-f
 RewriteCond %{REQUEST_FILENAME} !-d
 RewriteRule ^ index.php [QSA,L]
 
-<FilesMatch "\\.(env|sql|log|ini)$">
+<FilesMatch "\\.(env|sql|log|ini|lock|bak)$">
   Require all denied
 </FilesMatch>
+`;
+
+  const denyAllHtaccess = `Require all denied
+Options -Indexes
 `;
 
   const dashboardViewPhp = `<?php
@@ -1209,9 +1351,14 @@ RewriteRule ^ index.php [QSA,L]
 <nav class="navbar navbar-expand-lg bg-white border-bottom px-4">
   <a class="navbar-brand fw-bold" href="<?= e(APP_URL) ?>">codiLearn</a>
   <?php if ($user): ?>
-    <div class="ms-auto d-flex align-items-center gap-3">
+    <div class="ms-auto d-flex flex-wrap align-items-center gap-3">
       <a class="nav-link" href="?route=learners">Learners</a>
       <a class="nav-link" href="?route=batches">Batch Overview</a>
+      <?php if (($user['role_key'] ?? '') === 'admin'): ?>
+        <a class="nav-link" href="?route=migrations">Migrations</a>
+        <a class="nav-link" href="?route=diagnostics">Diagnostics</a>
+        <a class="nav-link" href="?route=backups">Backups</a>
+      <?php endif; ?>
       <span class="text-muted small"><?= e($user['full_name']) ?> · <?= e($user['display_name']) ?></span>
       <a class="btn btn-sm btn-outline-secondary" href="?route=logout">Logout</a>
     </div>
@@ -1404,47 +1551,49 @@ RewriteRule ^ index.php [QSA,L]
 </html>
 `;
 
-  const deployDoc = `# Hostinger Business Deployment Guide (https://trainer.codilearn.com)
+  const deployDoc = `# Hostinger Business GitHub Auto-Deployment & Installer Guide (https://trainer.codilearn.com)
 
 ## 1. Environment Requirements
 - Hostinger Business Web Hosting (PHP 8.2 or 8.3, MySQL / MariaDB, Apache)
-- Subdomain \`trainer.codilearn.com\` created in hPanel -> Domains -> Subdomains
-- Free Let's Encrypt SSL enabled and Force HTTPS turned ON
+- Subdomain \`trainer.codilearn.com\` pointing to \`public_html/\` with Let's Encrypt SSL enabled
 
-## 2. Database Installation (phpMyAdmin)
-1. Open **hPanel -> Databases -> Management** and create a MySQL database (e.g., \`u123456_codilearn\`) and user.
-2. Open **phpMyAdmin**, select the new database, and import \`database/schema.sql\`.
-3. Import \`database/seed.sql\` to populate roles, default settings, and initial Admin login (\`admin@codilearn.com\`).
-4. Immediately change the default Admin password upon first login.
+## 2. Only Manual Preparation Needed
+1. Open **hPanel -> Databases -> Management** and create an empty MySQL database and database user.
+2. Push this package to GitHub and connect the repository via **hPanel -> Git -> Auto Deployment**.
 
-## 3. Folder Structure & Upload
-Place sensitive folders one level above \`public_html/\` where Hostinger allows, or inside the subdomain root protected by \`.htaccess\`:
-- \`public_html/index.php\`, \`public_html/.htaccess\`, \`public_html/assets/\`, \`public_html/uploads/\`
-- \`app/\` (config, controllers, models, views, middleware)
-- \`storage/logs/\` and \`storage/exports/\` (set folder permissions to \`755\`, PHP files to \`644\`)
+## 3. Automatic 6-Step Installer (\`https://trainer.codilearn.com/install/\`)
+1. Open \`https://trainer.codilearn.com\` in your browser.
+2. Because \`installed.lock\` does not exist yet, the app automatically redirects to \`/install/\`.
+3. Follow the 6 steps:
+   - Step 1: PHP 8.2+, extensions, and persistent directory checks
+   - Step 2: Enter MySQL Host (\`localhost\`), Database Name, Username, Password and click **Test Database Connection**
+   - Step 3: Automatic creation of all tables, keys, indexes, roles, permissions, sidebar, and migration history (never overwrites existing data)
+   - Step 4: Create your Super Admin account via \`password_hash()\` (zero default public passwords)
+   - Step 5: Save Application Name, URL (\`https://trainer.codilearn.com\`), Time Zone (\`Asia/Kolkata\`), and Language
+   - Step 6: Writes protected credentials outside \`public_html\`, creates \`installed.lock\`, and locks \`/install/\`
 
-## 4. Environment Configuration (.htaccess or hPanel PHP Variables)
-Set environment variables without committing credentials to version control:
-- \`CODILEARN_APP_URL=https://trainer.codilearn.com\`
-- \`CODILEARN_ENV=production\`
-- \`DB_HOST=localhost\`
-- \`DB_NAME=your_db_name\`
-- \`DB_USER=your_db_user\`
-- \`DB_PASS=your_db_password\`
-
-## 5. Backup & Restore
-- Enable Hostinger Weekly/Daily Backups in hPanel.
-- Export MySQL snapshots via phpMyAdmin -> Export (Quick SQL) before schema upgrades.
+## 4. Persistent Data & Safe Git Upgrades
+- \`.gitignore\` excludes \`db.local.php\`, \`storage/\`, \`public_html/uploads/\`, backups, and logs so Git deployments never delete runtime data.
+- After pushing new code via GitHub, open **?route=migrations** (or **Installer & Migrations** in the dashboard) to inspect and apply pending non-destructive migrations.
 `;
 
   return [
-    { path: 'database/schema.sql', description: 'Complete 29-table MySQL / MariaDB InnoDB schema', content: schemaSql },
-    { path: 'database/seed.sql', description: 'Initial roles, admin user, and application settings SQL', content: seedSql },
-    { path: 'public_html/index.php', description: 'PHP 8.2 front controller and router', content: indexPhp },
+    { path: '.gitignore', description: 'Protects credentials, uploads, logs, backups, and lockfile from Git overwrites', content: gitignoreHostingerTemplate },
+    { path: 'database/schema.sql', description: 'Complete 31-table MySQL / MariaDB InnoDB schema incl. migrations & backups', content: schemaSql },
+    { path: 'database/seed.sql', description: 'Initial roles, sidebar, and settings SQL (no hardcoded admin password)', content: seedSql },
+    { path: 'public_html/index.php', description: 'PHP 8.2 front controller with auto-install redirect and admin system routes', content: indexPhp },
     { path: 'public_html/.htaccess', description: 'Apache HTTPS enforcement, clean routing, and directory protection', content: htaccess },
-    { path: 'app/config/config.php', description: 'Production PHP config, APP_URL, CSRF, and secure session settings', content: configPhp },
-    { path: 'app/config/database.php', description: 'PDO MySQL connection factory with prepared statements', content: databasePhp },
+    { path: 'public_html/install/index.php', description: '6-step CSRF-protected Hostinger automatic installation wizard', content: installWizardPhpTemplate },
+    { path: 'app/.htaccess', description: 'Blocks direct public HTTP access to PHP application internals', content: denyAllHtaccess },
+    { path: 'storage/.htaccess', description: 'Blocks direct public HTTP access to lockfile, logs, and backups', content: denyAllHtaccess },
+    { path: 'app/config/paths.php', description: 'External persistent data directory resolver for uploads, logs, backups, and lockfile', content: pathsPhpTemplate },
+    { path: 'app/config/config.php', description: 'Production PHP config, APP_URL, timezone, CSRF, and secure session settings', content: configPhp },
+    { path: 'app/config/database.php', description: 'PDO MySQL connection factory reading protected external config or env vars', content: databasePhp },
     { path: 'app/middleware/AuthMiddleware.php', description: 'Session timeout and server-side RBAC enforcement', content: authMiddlewarePhp },
+    { path: 'app/services/InstallerService.php', description: 'PHP requirements checker, DB probe, idempotent installer, and lock writer', content: installerServicePhpTemplate },
+    { path: 'app/services/MigrationService.php', description: 'Versioned database migration runner with safe rollback & destructive guard', content: migrationServicePhpTemplate },
+    { path: 'app/services/DiagnosticsService.php', description: 'PHP 8.2+, DB, permissions, SSL, API, and backup/restore services', content: diagnosticsAndBackupServicePhpTemplate },
+    { path: 'app/services/BackupService.php', description: 'Backup & Restore alias loader for clean autoloading', content: "<?php\nrequire_once __DIR__ . '/DiagnosticsService.php';\n" },
     { path: 'app/models/LearnerModel.php', description: 'Parameterized learner search & filter model', content: learnerModelPhp },
     { path: 'app/models/BatchModel.php', description: 'Batch overview, today-session launcher, and dependency checks', content: batchModelPhp },
     { path: 'app/models/CurriculumModel.php', description: 'Non-destructive syllabus module archive & delete model', content: curriculumModelPhp },
@@ -1453,7 +1602,10 @@ Set environment variables without committing credentials to version control:
     { path: 'app/views/learners/index.php', description: 'Bootstrap 5 Learners directory view', content: learnersViewPhp },
     { path: 'app/views/batches/overview.php', description: 'Bootstrap 5 Batch Overview view', content: batchesViewPhp },
     { path: 'app/views/sessions/attendance.php', description: 'Bootstrap 5 1-screen attendance marking view', content: attendanceViewPhp },
-    { path: 'DEPLOYMENT_HOSTINGER.md', description: 'Step-by-step Hostinger Business deployment & backup guide', content: deployDoc },
+    { path: 'app/views/system/migrations.php', description: 'Bootstrap 5 Admin Database Migrations manager', content: systemViewsPhpTemplates.migrationsViewPhp },
+    { path: 'app/views/system/diagnostics.php', description: 'Bootstrap 5 Admin Installation Diagnostics view', content: systemViewsPhpTemplates.diagnosticsViewPhp },
+    { path: 'app/views/system/backups.php', description: 'Bootstrap 5 Admin Backup & Restore view', content: systemViewsPhpTemplates.backupsViewPhp },
+    { path: 'DEPLOYMENT_HOSTINGER.md', description: 'GitHub + Hostinger Business auto-deployment & installer guide', content: deployDoc },
   ];
 }
 
@@ -1464,6 +1616,7 @@ export async function generateHostingerZipBuffer(): Promise<Buffer> {
     zip.file(f.path, f.content);
   }
   zip.file('storage/logs/.gitkeep', '');
+  zip.file('storage/backups/.gitkeep', '');
   zip.file('storage/exports/.gitkeep', '');
   zip.file('public_html/uploads/.gitkeep', '');
   return zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });

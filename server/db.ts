@@ -502,6 +502,32 @@ export function initializeSchema(): void {
       visible_roles_json TEXT NOT NULL DEFAULT '["admin"]',
       is_default INTEGER NOT NULL DEFAULT 1
     );
+
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      version TEXT NOT NULL UNIQUE,
+      description TEXT NOT NULL,
+      checksum TEXT NOT NULL,
+      batch_no INTEGER NOT NULL DEFAULT 1,
+      is_destructive INTEGER NOT NULL DEFAULT 0,
+      reversible INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'applied' CHECK (status IN ('applied', 'failed', 'rolled_back')),
+      error_message TEXT DEFAULT '',
+      applied_by TEXT DEFAULT 'system',
+      applied_at TEXT NOT NULL DEFAULT (datetime('now')),
+      rolled_back_at TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS backup_snapshots (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      filename TEXT NOT NULL UNIQUE,
+      backup_type TEXT NOT NULL DEFAULT 'manual',
+      schema_version TEXT NOT NULL,
+      size_bytes INTEGER NOT NULL DEFAULT 0,
+      record_summary_json TEXT NOT NULL DEFAULT '{}',
+      created_by TEXT DEFAULT 'admin',
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
   `);
 
   const ensureColumn = (table: string, col: string, def: string) => {

@@ -5,6 +5,7 @@ import {
   BookOpen,
   CalendarDays,
   CheckSquare,
+  Database,
   GraduationCap,
   Layers,
   LayoutDashboard,
@@ -47,6 +48,7 @@ const ICON_MAP: Record<string, React.ComponentType<{ className?: string }>> = {
   ShieldCheck,
   PanelLeft,
   Settings,
+  Database,
 };
 
 interface LayoutShellProps {

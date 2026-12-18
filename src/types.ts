@@ -59,6 +59,7 @@ export type AppView =
   | 'settings-access'
   | 'settings-sidebar'
   | 'settings-app'
+  | 'settings-system'
   | 'settings';
 
 export interface ToastMessage {

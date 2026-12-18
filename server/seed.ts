@@ -600,6 +600,7 @@ export const DEFAULT_SIDEBAR_ITEMS = [
   { item_key: 'settings-access', label: 'Access Control', group_name: 'SETTINGS', view_key: 'settings-access', module_key: 'settings', icon_name: 'ShieldCheck', sort_order: 11, is_enabled: 1, roles: ['admin'] },
   { item_key: 'settings-sidebar', label: 'Sidebar Configuration', group_name: 'SETTINGS', view_key: 'settings-sidebar', module_key: 'settings', icon_name: 'PanelLeft', sort_order: 12, is_enabled: 1, roles: ['admin'] },
   { item_key: 'settings-app', label: 'Application Settings', group_name: 'SETTINGS', view_key: 'settings-app', module_key: 'settings', icon_name: 'Settings', sort_order: 13, is_enabled: 1, roles: ['admin'] },
+  { item_key: 'settings-system', label: 'Installer & Migrations', group_name: 'SETTINGS', view_key: 'settings-system', module_key: 'settings', icon_name: 'Database', sort_order: 14, is_enabled: 1, roles: ['admin'] },
 ];
 
 export function ensureRbacAndSidebarSeeded(): void {
@@ -733,6 +734,27 @@ export function ensureRbacAndSidebarSeeded(): void {
           JSON.stringify(item.roles)
         );
       }
+    } else {
+      const hasSystemItem = db.prepare("SELECT 1 FROM sidebar_items WHERE item_key = 'settings-system'").get();
+      if (!hasSystemItem) {
+        db.prepare(
+          `INSERT INTO sidebar_items (item_key, label, group_name, view_key, module_key, icon_name, sort_order, is_enabled, visible_roles_json, is_default)
+           VALUES ('settings-system', 'Installer & Migrations', 'SETTINGS', 'settings-system', 'settings', 'Database', 14, 1, '["admin"]', 1)`
+        ).run();
+      }
+    }
+
+    // 6. Seed baseline applied migrations idempotently if empty
+    const migCount = (db.prepare('SELECT COUNT(*) as c FROM schema_migrations').get() as { c: number }).c;
+    if (migCount === 0) {
+      const insMig = db.prepare(
+        `INSERT OR IGNORE INTO schema_migrations (version, description, checksum, batch_no, is_destructive, reversible, status, applied_by)
+         VALUES (?, ?, ?, 1, 0, 0, 'applied', 'installer')`
+      );
+      insMig.run('2026_12_01_001', 'Initial 29-table core training operations schema', 'sha256:init-001');
+      insMig.run('2026_12_15_002', 'RBAC module permissions and dynamic sidebar catalog', 'sha256:rbac-002');
+      insMig.run('2026_12_17_003', 'Non-destructive soft delete columns and trainer/session indexes', 'sha256:idx-003');
+      insMig.run('2026_12_18_004', 'Migration versioning and backup snapshot tracking tables', 'sha256:mig-004');
     }
   });
 
