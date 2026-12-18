@@ -1,0 +1,6 @@
+{
+  "name": "codiLearn Training Management System",
+  "description": "Complete multi-user training operations, batch scheduling, session attendance, and learner progress tracking platform for codiLearn.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
