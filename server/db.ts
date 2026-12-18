@@ -13,12 +13,66 @@ export interface DbClient {
   execute(sql: string, params?: unknown[]): Promise<DbExecuteResult>;
 }
 
+export type MysqlErrorCode =
+  | 'ER_ACCESS_DENIED_ERROR'
+  | 'ER_BAD_DB_ERROR'
+  | 'ECONNREFUSED'
+  | 'ETIMEDOUT'
+  | 'ENOTFOUND'
+  | 'MISSING_ENV_VARIABLE'
+  | 'UNKNOWN_DATABASE_ERROR';
+
+export type EnvVarPresence = 'configured' | 'missing';
+
+export interface MysqlEnvStatus {
+  MYSQL_HOST: EnvVarPresence;
+  MYSQL_PORT: EnvVarPresence;
+  MYSQL_DATABASE: EnvVarPresence;
+  MYSQL_USER: EnvVarPresence;
+  MYSQL_PASSWORD: EnvVarPresence;
+}
+
+export interface MysqlMigrationStatusSummary {
+  initialized: boolean;
+  latestVersion: string | null;
+  appliedCount: number;
+  pendingCount: number;
+  failedCount: number;
+}
+
+export interface MysqlHealthCheckResult {
+  connected: boolean;
+  connectionTest?: number;
+  selectedDatabase?: string | null;
+  version?: string;
+  migrationStatus?: MysqlMigrationStatusSummary;
+  errorCode?: MysqlErrorCode;
+  message?: string;
+  error?: string;
+}
+
 export interface MySqlConfigSummary {
   host: string;
   port: number;
   database: string;
   user: string;
   configured: boolean;
+}
+
+export function getMysqlEnvStatus(): MysqlEnvStatus {
+  return {
+    MYSQL_HOST: process.env.MYSQL_HOST?.trim() ? 'configured' : 'missing',
+    MYSQL_PORT: process.env.MYSQL_PORT?.trim() ? 'configured' : 'missing',
+    MYSQL_DATABASE: process.env.MYSQL_DATABASE?.trim() ? 'configured' : 'missing',
+    MYSQL_USER: process.env.MYSQL_USER?.trim() ? 'configured' : 'missing',
+    MYSQL_PASSWORD: process.env.MYSQL_PASSWORD && process.env.MYSQL_PASSWORD.length > 0 ? 'configured' : 'missing',
+  };
+}
+
+function getUnexpectedLegacyDbEnvNames(): string[] {
+  return ['DB_HOST', 'DB_PORT', 'DB_NAME', 'DB_USER', 'DB_PASSWORD'].filter((key) =>
+    Boolean(process.env[key]?.trim())
+  );
 }
 
 function readMysqlConfig() {
@@ -43,12 +97,13 @@ function readMysqlConfig() {
 
 export function getMysqlConfigSummary(): MySqlConfigSummary {
   const cfg = readMysqlConfig();
+  const envStatus = getMysqlEnvStatus();
   return {
     host: cfg.host,
     port: cfg.port,
     database: cfg.database,
     user: cfg.user,
-    configured: Boolean(cfg.host && cfg.database && cfg.user),
+    configured: envStatus.MYSQL_DATABASE === 'configured' && envStatus.MYSQL_USER === 'configured',
   };
 }
 
@@ -101,6 +156,57 @@ function sanitizeDbError(err: unknown): string {
     return raw.split(pwd).join('***');
   }
   return raw;
+}
+
+export function classifyMysqlError(err: unknown): { errorCode: MysqlErrorCode; message: string } {
+  const rawCode =
+    typeof err === 'object' && err !== null && 'code' in err ? String((err as { code?: unknown }).code || '') : '';
+  const rawErrno =
+    typeof err === 'object' && err !== null && 'errno' in err ? Number((err as { errno?: unknown }).errno) : NaN;
+  const envStatus = getMysqlEnvStatus();
+
+  if (rawCode === 'ER_ACCESS_DENIED_ERROR' || rawCode === 'ER_DBACCESS_DENIED_ERROR' || rawErrno === 1045 || rawErrno === 1044) {
+    const pwdHint = envStatus.MYSQL_PASSWORD === 'missing' ? ' (MYSQL_PASSWORD is missing)' : '';
+    return {
+      errorCode: 'ER_ACCESS_DENIED_ERROR',
+      message: `MySQL authentication failed${pwdHint}`,
+    };
+  }
+
+  if (rawCode === 'ER_BAD_DB_ERROR' || rawErrno === 1049) {
+    return {
+      errorCode: 'ER_BAD_DB_ERROR',
+      message: 'MySQL database does not exist or cannot be selected (check MYSQL_DATABASE)',
+    };
+  }
+
+  if (rawCode === 'ECONNREFUSED') {
+    return {
+      errorCode: 'ECONNREFUSED',
+      message: 'MySQL server refused connection (check MYSQL_HOST, MYSQL_PORT, or use 127.0.0.1 instead of localhost)',
+    };
+  }
+
+  if (rawCode === 'ETIMEDOUT' || rawCode === 'ECONNRESET' || rawCode === 'PROTOCOL_CONNECTION_LOST') {
+    return {
+      errorCode: 'ETIMEDOUT',
+      message: 'MySQL connection timed out (check MYSQL_HOST, MYSQL_PORT, and network access)',
+    };
+  }
+
+  if (rawCode === 'ENOTFOUND' || rawCode === 'EAI_AGAIN') {
+    return {
+      errorCode: 'ENOTFOUND',
+      message: 'MySQL hostname could not be resolved (check MYSQL_HOST)',
+    };
+  }
+
+  return {
+    errorCode: 'UNKNOWN_DATABASE_ERROR',
+    message: rawCode
+      ? `MySQL connection error (${rawCode})`
+      : 'Unexpected MySQL connection error',
+  };
 }
 
 type SqlParam = string | number | bigint | boolean | Date | Buffer | null;
@@ -166,27 +272,100 @@ export async function withTransaction<T>(fn: (tx: DbClient) => Promise<T>): Prom
   }
 }
 
-export async function testMysqlConnection(): Promise<{ connected: boolean; version?: string; error?: string }> {
-  const summary = getMysqlConfigSummary();
-  if (!summary.configured) {
-    const msg = 'MySQL environment variables (MYSQL_HOST, MYSQL_DATABASE, MYSQL_USER) are not configured.';
+export async function testMysqlConnection(): Promise<MysqlHealthCheckResult> {
+  const envStatus = getMysqlEnvStatus();
+  const missingRequired = (['MYSQL_DATABASE', 'MYSQL_USER'] as const).filter(
+    (key) => envStatus[key] === 'missing'
+  );
+
+  if (missingRequired.length > 0) {
+    const allMissing = (
+      ['MYSQL_HOST', 'MYSQL_PORT', 'MYSQL_DATABASE', 'MYSQL_USER', 'MYSQL_PASSWORD'] as const
+    ).filter((key) => envStatus[key] === 'missing');
+    const legacyNames = getUnexpectedLegacyDbEnvNames();
+    const legacyNote =
+      legacyNames.length > 0
+        ? `; found ${legacyNames.join(', ')} which are ignored by Node — configure MYSQL_* variables instead`
+        : '';
+    const msg = `Missing MySQL environment variable(s): ${allMissing.join(', ')}${legacyNote}`;
     lastDbError = msg;
-    return { connected: false, error: msg };
+    return {
+      connected: false,
+      errorCode: 'MISSING_ENV_VARIABLE',
+      message: msg,
+      error: msg,
+    };
   }
+
   try {
     const conn = await getPool().getConnection();
     try {
-      const [rows] = await conn.query<RowDataPacket[]>('SELECT VERSION() AS version');
-      const version = String((rows[0] as { version?: string } | undefined)?.version || 'MySQL');
+      const [pingRows] = await conn.query<RowDataPacket[]>('SELECT 1 AS connection_test');
+      const connectionTest = Number((pingRows[0] as { connection_test?: unknown } | undefined)?.connection_test ?? 1);
+
+      const [metaRows] = await conn.query<RowDataPacket[]>(
+        'SELECT DATABASE() AS selected_database, VERSION() AS version'
+      );
+      const meta = (metaRows[0] as { selected_database?: string | null; version?: string } | undefined) || {};
+      const version = String(meta.version || 'MySQL');
+      const selectedDatabase = meta.selected_database ? String(meta.selected_database) : null;
+
+      let migrationStatus: MysqlMigrationStatusSummary = {
+        initialized: false,
+        latestVersion: null,
+        appliedCount: 0,
+        pendingCount: 0,
+        failedCount: 0,
+      };
+
+      try {
+        const [migTableRows] = await conn.query<RowDataPacket[]>(
+          `SELECT COUNT(*) AS cnt
+           FROM INFORMATION_SCHEMA.TABLES
+           WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'schema_migrations'`
+        );
+        const hasMigrationsTable = Number((migTableRows[0] as { cnt?: unknown } | undefined)?.cnt || 0) > 0;
+        if (hasMigrationsTable) {
+          const [migRows] = await conn.query<RowDataPacket[]>(
+            'SELECT version, status FROM schema_migrations ORDER BY id ASC'
+          );
+          const rows = migRows as Array<{ version?: string; status?: string }>;
+          const applied = rows.filter((r) => r.status === 'applied');
+          const pending = rows.filter((r) => r.status === 'pending');
+          const failed = rows.filter((r) => r.status === 'failed');
+          migrationStatus = {
+            initialized: true,
+            latestVersion: applied.length > 0 ? String(applied[applied.length - 1].version) : null,
+            appliedCount: applied.length,
+            pendingCount: pending.length,
+            failedCount: failed.length,
+          };
+        }
+      } catch {
+        // Non-fatal: keep health endpoint resilient if schema_migrations is unreadable
+      }
+
       lastDbError = null;
-      return { connected: true, version };
+      return {
+        connected: true,
+        connectionTest,
+        selectedDatabase,
+        version,
+        migrationStatus,
+      };
     } finally {
       conn.release();
     }
   } catch (err) {
-    const msg = sanitizeDbError(err);
-    lastDbError = msg;
-    return { connected: false, error: msg };
+    const classified = classifyMysqlError(err);
+    const sanitized = sanitizeDbError(err);
+    lastDbError = `${classified.errorCode}: ${sanitized}`;
+    return {
+      connected: false,
+      errorCode: classified.errorCode,
+      message: classified.message,
+      error: classified.message,
+    };
   }
 }
 

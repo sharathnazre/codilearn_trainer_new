@@ -4,9 +4,10 @@ import fs from 'fs';
 import http from 'http';
 import path from 'path';
 import {
+  classifyMysqlError,
   closePool,
   getLastDatabaseError,
-  getMysqlConfigSummary,
+  getMysqlEnvStatus,
   initializeSchema,
   isDatabaseReady,
   setDatabaseStatus,
@@ -61,12 +62,10 @@ async function ensureDatabaseInitialized(): Promise<boolean> {
     try {
       const conn = await testMysqlConnection();
       if (!conn.connected) {
-        const msg = conn.error || 'MySQL connection unavailable';
-        setDatabaseStatus(false, msg);
-        const cfg = getMysqlConfigSummary();
-        console.error(
-          `[codiLearn DB] MySQL not ready (host=${cfg.host}, port=${cfg.port}, db=${cfg.database || '(unset)'}, user=${cfg.user || '(unset)'}): ${msg}`
-        );
+        const errorCode = conn.errorCode || 'UNKNOWN_DATABASE_ERROR';
+        const msg = conn.message || conn.error || 'MySQL connection unavailable';
+        setDatabaseStatus(false, `${errorCode}: ${msg}`);
+        console.error(`[codiLearn DB] MySQL connection failed (errorCode=${errorCode}): ${msg}`);
         return false;
       }
 
@@ -79,11 +78,11 @@ async function ensureDatabaseInitialized(): Promise<boolean> {
       console.log(`[codiLearn DB] Connected to MySQL (${conn.version || 'MySQL'}) and verified schema.`);
       return true;
     } catch (err) {
+      const classified = classifyMysqlError(err);
       const msg = sanitizeErrorMessage(err);
-      setDatabaseStatus(false, msg);
-      const cfg = getMysqlConfigSummary();
+      setDatabaseStatus(false, `${classified.errorCode}: ${msg}`);
       console.error(
-        `[codiLearn DB] Initialization failed (host=${cfg.host}, port=${cfg.port}, db=${cfg.database || '(unset)'}): ${msg}`
+        `[codiLearn DB] Initialization failed (errorCode=${classified.errorCode}): ${classified.message}`
       );
       return false;
     } finally {
@@ -96,6 +95,10 @@ async function ensureDatabaseInitialized(): Promise<boolean> {
 
 async function startServer() {
   const appVersion = readAppVersion();
+  const envStatus = getMysqlEnvStatus();
+  console.info(
+    `[codiLearn DB] Startup MySQL env status: MYSQL_HOST=${envStatus.MYSQL_HOST}, MYSQL_PORT=${envStatus.MYSQL_PORT}, MYSQL_DATABASE=${envStatus.MYSQL_DATABASE}, MYSQL_USER=${envStatus.MYSQL_USER}, MYSQL_PASSWORD=${envStatus.MYSQL_PASSWORD}`
+  );
 
   // Attempt MySQL initialization at startup without crashing HTTP boot if MySQL is temporarily unavailable
   await ensureDatabaseInitialized();
@@ -110,21 +113,47 @@ async function startServer() {
   const uploadsDir = path.resolve(process.cwd(), 'storage', 'uploads');
   if (!fs.existsSync(uploadsDir)) fs.mkdirSync(uploadsDir, { recursive: true });
 
-  // Diagnostic health endpoint (never leaks credentials)
+  // Diagnostic health endpoint (never leaks passwords, secrets, or connection strings)
   app.get('/api/health', async (_req, res) => {
     const conn = await testMysqlConnection();
-    if (conn.connected && !isDatabaseReady()) {
+    if (!conn.connected) {
+      res.status(503).json({
+        status: 'degraded',
+        app: 'codiLearn Training Management System',
+        version: appVersion,
+        database: {
+          connected: false,
+          type: 'mysql',
+          errorCode: conn.errorCode || 'UNKNOWN_DATABASE_ERROR',
+          message: conn.message || conn.error || 'MySQL connection unavailable',
+        },
+        timestamp: new Date().toISOString(),
+      });
+      return;
+    }
+
+    if (!isDatabaseReady()) {
       await ensureDatabaseInitialized();
     }
-    const ready = conn.connected && isDatabaseReady();
+
+    const ready = isDatabaseReady();
     res.status(ready ? 200 : 503).json({
       status: ready ? 'ok' : 'degraded',
       app: 'codiLearn Training Management System',
       version: appVersion,
       database: {
-        connected: conn.connected,
+        connected: true,
         type: 'mysql',
-        ...(conn.connected && conn.version ? { version: conn.version } : {}),
+        connectionTest: conn.connectionTest ?? 1,
+        selectedDatabase: conn.selectedDatabase ?? null,
+        ...(conn.version ? { version: conn.version } : {}),
+        ...(conn.migrationStatus ? { migrationStatus: conn.migrationStatus } : {}),
+        ...(!ready
+          ? {
+              errorCode: 'UNKNOWN_DATABASE_ERROR',
+              message: 'MySQL connected, but application schema initialization did not complete',
+            }
+          : {}),
       },
       timestamp: new Date().toISOString(),
     });
