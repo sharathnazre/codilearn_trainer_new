@@ -98,14 +98,19 @@ router.post('/curriculum',handler(async(req,res)=>{
   res.json({course_code:code,wp_course_id:wpCourse,trainer_course_id:course.id,version:versions[0],modules:[...modules.values()],unmatched});
 }));
 router.post('/batches',handler(async(req,res)=>{
-  const i=parseIdentity(req.body);const c=await mappedCourse(client,i);
+  // Course-only lookup before an admission exists; no student information is required.
+  const i=req.body?.scope==='course'
+    ? {code:String(req.body.course_code||'').trim().toUpperCase(),wpCourse:Number(req.body.wp_course_id)}
+    : parseIdentity(req.body);
+  if(!/^[A-Z0-9][A-Z0-9_-]{0,39}$/.test(i.code)||!Number.isSafeInteger(i.wpCourse)||i.wpCourse<1)throw new BridgeError(422,'Valid course and LMS ID required.');
+  const c=await mappedCourse(client,i);
   if(!c.is_active){res.json({batches:[],reason:'Trainer course is inactive; confirm duration first.'});return;}
-  const rows=await client.query<BatchRecord & {batch_code:string;batch_name:string;class_start_date:string}>(`SELECT b.id,b.batch_code,b.batch_name,b.batch_status,b.class_start_date,b.training_mode,b.max_capacity,b.enrollment_start_date,b.enrollment_closing_date,b.enrollment_status_override,
+  const rows=await client.query<BatchRecord & {batch_code:string;batch_name:string;class_start_date:string;trainer_name:string}>(`SELECT b.id,b.batch_code,b.batch_name,b.batch_status,b.class_start_date,t.full_name AS trainer_name,b.training_mode,b.max_capacity,b.enrollment_start_date,b.enrollment_closing_date,b.enrollment_status_override,
     (SELECT COUNT(*) FROM batch_students bs WHERE bs.batch_id=b.id AND bs.is_current=1) AS learner_count
     FROM batches b JOIN course_versions v ON v.id=b.course_version_id AND v.course_id=b.course_id AND v.is_active=1
     JOIN trainers t ON t.id=b.main_trainer_id AND t.deleted_at IS NULL AND t.status='Active'
     WHERE b.course_id=? AND b.deleted_at IS NULL AND b.batch_status IN ('Upcoming','Active','Ongoing','Running') AND COALESCE(b.enrollment_status_override,'')<>'Closed' ORDER BY b.class_start_date,b.id`,[c.id]);
-  res.json({batches:rows.filter(b=>isOpenBatch(b,Number(b.learner_count||0))).map(({id,batch_code,batch_name,batch_status,class_start_date,training_mode,max_capacity,learner_count})=>({id,batch_code,batch_name,batch_status,class_start_date,training_mode,max_capacity,learner_count}))});
+  res.json({batches:rows.filter(b=>isOpenBatch(b,Number(b.learner_count||0))).map(({id,batch_code,batch_name,batch_status,class_start_date,trainer_name,training_mode,max_capacity,learner_count})=>({id,batch_code,batch_name,batch_status,class_start_date,trainer_name,training_mode,max_capacity,learner_count}))});
 }));
 // Explicitly scoped status, only attendance submitted by Trainer.
 router.post('/status',handler(async(req,res)=>{
