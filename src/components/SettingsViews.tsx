@@ -121,7 +121,7 @@ export function UserManagementView({
             fullName: form.fullName,
             email: form.email,
             username: form.username,
-            password: form.password || 'CodiLearn@2026',
+            password: form.password,
             roleId: Number(form.roleId),
             isActive: form.isActive,
             linkProfileType: form.linkProfileType,
@@ -162,8 +162,8 @@ export function UserManagementView({
 
   async function handleResetPassword(e: React.FormEvent) {
     e.preventDefault();
-    if (!resetUser || newPassword.length < 6) {
-      onToast('error', 'Password must be at least 6 characters.');
+    if (!resetUser || newPassword.length < 12) {
+      onToast('error', 'Password must be at least 12 characters.');
       return;
     }
     try {
@@ -287,7 +287,7 @@ export function UserManagementView({
               {!editingUser && (
                 <div>
                   <label className="block font-medium text-slate-700 mb-1">Initial Password</label>
-                  <input type="password" value={form.password} onChange={(e) => setForm({ ...form, password: e.target.value })} placeholder="Default: CodiLearn@2026" className="w-full border border-slate-200 rounded-lg px-3 py-2" />
+                  <input type="password" value={form.password} onChange={(e) => setForm({ ...form, password: e.target.value })} required minLength={12} placeholder="Unique password (at least 12 characters)" className="w-full border border-slate-200 rounded-lg px-3 py-2" />
                 </div>
               )}
               <div className="grid grid-cols-2 gap-2">
@@ -354,10 +354,10 @@ export function UserManagementView({
               <input
                 type="password"
                 required
-                minLength={6}
+                minLength={12}
                 value={newPassword}
                 onChange={(e) => setNewPassword(e.target.value)}
-                placeholder="Minimum 6 characters"
+                placeholder="Minimum 12 characters"
                 className="w-full border border-slate-200 rounded-lg px-3 py-2"
               />
               <div className="flex justify-end gap-2">

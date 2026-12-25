@@ -1887,7 +1887,7 @@ function TrainerFormModal({
                       type="password"
                       value={form.password}
                       onChange={(e) => setForm({ ...form, password: e.target.value })}
-                      placeholder="Default: CodiLearn@2026"
+                      placeholder="Unique password or leave inactive" minLength={12}
                       className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg"
                     />
                   </div>

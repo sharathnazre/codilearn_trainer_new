@@ -13,8 +13,8 @@ import {
   testMysqlConnection,
   validateMysqlEnv,
 } from './server/db.ts';
-import { ensureRbacAndSidebarSeeded, seedDatabaseIfEmpty } from './server/seed.ts';
-import { importLegacyExportIfTargetEmpty } from './scripts/migrate-sqlite-to-mysql.ts';
+import { ensureRbacAndSidebarSeeded, ensureBaseRoles } from './server/seed.ts';
+import { bootstrapOwnerFromEnvironment } from './server/bootstrapOwner.ts';
 import authRoutes from './server/routes/authRoutes.ts';
 import learnerRoutes from './server/routes/learnerRoutes.ts';
 import batchRoutes from './server/routes/batchRoutes.ts';
@@ -70,9 +70,9 @@ async function ensureDatabaseInitialized(): Promise<boolean> {
       }
 
       await initializeSchema();
-      await importLegacyExportIfTargetEmpty();
-      await seedDatabaseIfEmpty();
+      await ensureBaseRoles();
       await ensureRbacAndSidebarSeeded();
+      await bootstrapOwnerFromEnvironment();
       const migResult = await applyPendingNonDestructiveMigrations('system_startup');
       await ensureInstallLockIfSeeded();
       setDatabaseStatus(true, null);

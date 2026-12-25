@@ -21,7 +21,7 @@ import {
   X,
 } from 'lucide-react';
 import { apiFetch, setAuthToken } from '../lib/api';
-import type { AppView, AuthUser, RoleKey } from '../types';
+import type { AppView, AuthUser } from '../types';
 
 interface DynamicSidebarItem {
   id: number;
@@ -81,7 +81,6 @@ export function LayoutShell({
   const [notifications, setNotifications] = useState<
     Array<{ id: number; category: string; title: string; message: string; link_view: string; is_read: number; created_at: string }>
   >([]);
-  const [roleSwitching, setRoleSwitching] = useState(false);
 
   useEffect(() => {
     apiFetch<{ items: DynamicSidebarItem[] }>('/api/sidebar')
@@ -108,22 +107,6 @@ export function LayoutShell({
     }, 200);
     return () => clearTimeout(timer);
   }, [searchTerm]);
-
-  async function handleRoleSwitch(nextRole: RoleKey) {
-    if (nextRole === user.role) return;
-    setRoleSwitching(true);
-    try {
-      const res = await apiFetch<{ token: string; user: AuthUser }>('/api/auth/demo-switch', {
-        method: 'POST',
-        body: JSON.stringify({ role: nextRole }),
-      });
-      setAuthToken(res.token);
-      onUserChanged(res.user);
-      onNavigate('dashboard');
-    } finally {
-      setRoleSwitching(false);
-    }
-  }
 
   async function handleLogout() {
     try {
@@ -262,27 +245,6 @@ export function LayoutShell({
         </nav>
 
         <div className="p-4 border-t border-slate-200 text-xs text-slate-500 space-y-2.5">
-          <div className="sm:hidden">
-            <label htmlFor="mobile-demo-role-select" className="block text-[11px] font-medium text-slate-500 mb-1">
-              Switch Role
-            </label>
-            <select
-              id="mobile-demo-role-select"
-              value={user.role}
-              disabled={roleSwitching}
-              onChange={(e) => {
-                handleRoleSwitch(e.target.value as RoleKey);
-                setSidebarOpen(false);
-              }}
-              className="w-full text-xs font-medium bg-slate-50 border border-slate-200 rounded-md px-2.5 py-1.5 text-slate-800 focus:outline-none focus:border-blue-600"
-            >
-              <option value="admin">Admin</option>
-              <option value="main_trainer">Main Trainer</option>
-              <option value="co_trainer">Co-Trainer</option>
-              <option value="mentor">Mentor</option>
-              <option value="student">Student / Learner</option>
-            </select>
-          </div>
           <div>
             <div className="font-medium text-slate-800 truncate">{user.fullName}</div>
             <div className="mt-0.5 flex items-center justify-between">
@@ -430,25 +392,6 @@ export function LayoutShell({
           </div>
 
           <div className="flex items-center gap-3 shrink-0">
-            <div className="hidden sm:flex items-center gap-1.5">
-              <label htmlFor="demo-role-select" className="text-xs text-slate-500 whitespace-nowrap">
-                Role:
-              </label>
-              <select
-                id="demo-role-select"
-                value={user.role}
-                disabled={roleSwitching}
-                onChange={(e) => handleRoleSwitch(e.target.value as RoleKey)}
-                className="text-xs font-medium bg-slate-50 border border-slate-200 rounded-md px-2.5 py-1.5 text-slate-800 focus:outline-none focus:border-blue-600 cursor-pointer"
-              >
-                <option value="admin">Admin</option>
-                <option value="main_trainer">Main Trainer</option>
-                <option value="co_trainer">Co-Trainer</option>
-                <option value="mentor">Mentor</option>
-                <option value="student">Student / Learner</option>
-              </select>
-            </div>
-
             <div className="relative">
               <button
                 type="button"

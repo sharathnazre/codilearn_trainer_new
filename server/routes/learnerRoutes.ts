@@ -11,6 +11,7 @@ import {
   requireAuth,
   requirePermission,
 } from '../auth.ts';
+import { inaccessiblePassword } from '../passwordPolicy.ts';
 import { computeLearnerMetrics, getReferenceDate } from '../domainHelpers.ts';
 
 const router = Router();
@@ -282,8 +283,8 @@ router.post(
         let userId = existingUser?.id;
         if (!userId) {
           const insU = await tx.execute(
-            'INSERT INTO users (email, username, password_hash, full_name, role_id, is_active) VALUES (?, ?, ?, ?, ?, 1)',
-            [email, email.split('@')[0], hashPassword('CodiLearn@2026'), fullName, studentRole.id]
+            'INSERT INTO users (email, username, password_hash, full_name, role_id, is_active) VALUES (?, ?, ?, ?, ?, 0)',
+            [email, email.split('@')[0], hashPassword(inaccessiblePassword()), fullName, studentRole.id]
           );
           userId = insU.insertId;
         }
@@ -453,8 +454,8 @@ router.post(
         let uid = existingUser?.id;
         if (!uid) {
           const insU = await tx.execute(
-            'INSERT INTO users (email, username, password_hash, full_name, role_id, is_active) VALUES (?, ?, ?, ?, ?, 1)',
-            [email, email.split('@')[0], hashPassword('CodiLearn@2026'), fullName, studentRole.id]
+            'INSERT INTO users (email, username, password_hash, full_name, role_id, is_active) VALUES (?, ?, ?, ?, ?, 0)',
+            [email, email.split('@')[0], hashPassword(inaccessiblePassword()), fullName, studentRole.id]
           );
           uid = insU.insertId;
         }

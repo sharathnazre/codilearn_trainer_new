@@ -330,6 +330,8 @@ export async function logAudit(
   newVal: unknown,
   ip = ''
 ): Promise<void> {
+  const redact = (key: string, value: unknown) =>
+    /password|secret|token|credential|api[_-]?key/i.test(key) ? '[REDACTED]' : value;
   await db.execute(
     `INSERT INTO audit_logs (user_id, action, entity_type, entity_id, old_value_json, new_value_json, ip_address)
      VALUES (?, ?, ?, ?, ?, ?, ?)`,
@@ -338,8 +340,8 @@ export async function logAudit(
       action,
       entityType,
       entityId,
-      oldVal !== undefined && oldVal !== null ? JSON.stringify(oldVal) : null,
-      newVal !== undefined && newVal !== null ? JSON.stringify(newVal) : null,
+      oldVal !== undefined && oldVal !== null ? JSON.stringify(oldVal, redact) : null,
+      newVal !== undefined && newVal !== null ? JSON.stringify(newVal, redact) : null,
       ip,
     ]
   );
