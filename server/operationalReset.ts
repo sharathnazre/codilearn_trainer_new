@@ -13,7 +13,7 @@ const OPERATIONS = [
   'assignment_submissions','assessment_results','student_missed_topics','student_topic_progress',
   'attendance','session_topics','session_staff','mentor_followups','learner_documents','learner_remarks',
   'batch_students','batch_staff_assignments','assignments','assessments','study_materials',
-  'class_sessions','learners','batches','course_topics','course_modules','course_versions','courses',
+  'class_sessions','learners','crm_trainer_package_identity','batches','course_topics','course_modules','course_versions','courses',
   'trainers','mentors','notifications','audit_logs'
 ] as const;
 const KEEP_TABLES = [
@@ -94,7 +94,7 @@ async function backupLive(tx:DbClient,c:ResetConfig,target:{database:string;owne
      decoded.database!==target.database||decoded.ownerId!==target.ownerId||(fs.statSync(dest).mode&0o077)!==0)throw new Error('Trainer exact backup verification failed.');
   const marker={nonce:c.nonce,database:target.database,ownerId:target.ownerId,sha256:sha(disk),file,counts};
   // Metadata contains no record contents or credentials.
-  await tx.execute('INSERT INTO backup_snapshots (filename,backup_type,schema_version,size_bytes,record_summary_json,created_by) VALUES (?,?,?,?,?,?)',[file,'operator_reset_full','2026_12_18_005',disk.length,JSON.stringify(counts),'operator_maintenance']);
+  await tx.execute('INSERT INTO backup_snapshots (filename,backup_type,schema_version,size_bytes,record_summary_json,created_by) VALUES (?,?,?,?,?,?)',[file,'operator_reset_full','2026_12_26_006',disk.length,JSON.stringify(counts),'operator_maintenance']);
   console.info('[codiLearn reset] Verified full private backup: '+JSON.stringify({file,sha256:marker.sha256,tables:ALL_TABLES.length,bytes:disk.length,users:counts.users,learners:counts.learners,batches:counts.batches,trainers:counts.trainers,courses:counts.courses,attendance:counts.attendance,ownerId:target.ownerId}));
   return marker;
 }

@@ -21,9 +21,12 @@ export function parseIdentity(raw:unknown){
   const emailHash=String(p.email_sha256??'').toLowerCase();
   const wpCourse=Number(p.wp_course_id);
   if(!/^[1-9][0-9]{0,17}$/.test(id)||!/^[A-Z0-9][A-Z0-9_-]{0,39}$/.test(code)||!/^[a-f0-9]{64}$/.test(emailHash)||!Number.isSafeInteger(wpCourse)||wpCourse<1)throw new BridgeError(422,'Valid enrollment, course mapping and identity required.');
-  return {id,code,emailHash,wpCourse,key:'CRM-'+id};
+  const packageId=p.crm_package_id===undefined?null:String(p.crm_package_id);
+  if(packageId!==null&&!/^[1-9][0-9]{0,17}$/.test(packageId))throw new BridgeError(422,'Invalid package identity.');
+  return {id,code,emailHash,wpCourse,key:'CRM-'+id,packageId};
 }
 type Identity=ReturnType<typeof parseIdentity>;
+function responseIdentity(i:Identity){return {crm_enrolment_id:i.id,course_code:i.code,wp_course_id:i.wpCourse,...(i.packageId?{crm_package_id:i.packageId}:{})};}
 export function summarizeAttendance(rows:{status:string}[]){
   const counts={Present:0,Late:0,Absent:0,Excused:0};
   for(const row of rows) {if(!Object.hasOwn(counts,row.status)) throw new BridgeError(409,'An unsupported attendance status requires review.');counts[row.status as keyof typeof counts]++;}
@@ -40,10 +43,10 @@ async function mappedCourse(client:DbClient,i:Pick<Identity,'code'|'wpCourse'>,l
   if(!c||sourceCourseId(c.description)!==i.wpCourse)throw new BridgeError(409,'Trainer course and LMS IDs need reconciliation. No changes made.');
   return c;
 }
-type Learner={id:number;email:string;phone:string;course_id:number;current_batch_id:number|null;is_active:number;deleted_at:string|null;enrollment_status:string};
+type Learner={id:number;email:string;phone:string;course_id:number;current_batch_id:number|null;is_active:number;deleted_at:string|null;enrollment_status:string;crm_package_id?:string|null};
 async function linkedLearner(client:DbClient,i:Identity,courseId:number,lock=false){
-  const l=await client.queryOne<Learner>('SELECT id,email,phone,course_id,current_batch_id,is_active,deleted_at,enrollment_status FROM learners WHERE student_id=?'+(lock?' FOR UPDATE':''),[i.key]);
-  if(l&&(emailHash(l.email)!==i.emailHash||l.course_id!==courseId||l.deleted_at))throw new BridgeError(409,'Existing learner identity or course changed. Manual reconciliation required.');
+  const l=await client.queryOne<Learner>('SELECT id,email,phone,course_id,current_batch_id,is_active,deleted_at,enrollment_status,crm_package_id FROM learners WHERE student_id=?'+(lock?' FOR UPDATE':''),[i.key]);
+  if(l&&(emailHash(l.email)!==i.emailHash||l.course_id!==courseId||l.deleted_at||(l.crm_package_id??null)!==i.packageId))throw new BridgeError(409,'Existing learner identity or course changed. Manual reconciliation required.');
   return l;
 }
 type BatchRecord={id:number;course_id:number;course_version_id:number;main_trainer_id:number;co_trainer_id:number|null;mentor_id:number|null;preferred_language:string;training_mode:string;max_capacity:number;batch_status:string;enrollment_status_override:string|null;enrollment_start_date:string;enrollment_closing_date:string;learner_count?:number};
@@ -107,14 +110,14 @@ router.post('/batches',handler(async(req,res)=>{
 // Explicitly scoped status, only attendance submitted by Trainer.
 router.post('/status',handler(async(req,res)=>{
   const i=parseIdentity(req.body);const c=await mappedCourse(client,i);const l=await linkedLearner(client,i,c.id);
-  if(!l){res.json({state:'not_linked',crm_enrolment_id:i.id,course_code:i.code,wp_course_id:i.wpCourse,trainer_course_id:c.id});return;}
+  if(!l){res.json({state:'not_linked',...responseIdentity(i),trainer_course_id:c.id});return;}
   const batch= l.current_batch_id?await client.queryOne<{id:number;batch_code:string;batch_name:string;batch_status:string;course_id:number;trainer_name:string}>(`SELECT b.id,b.batch_code,b.batch_name,b.batch_status,b.course_id,t.full_name AS trainer_name FROM batches b JOIN trainers t ON t.id=b.main_trainer_id WHERE b.id=? AND b.deleted_at IS NULL`,[l.current_batch_id]):null;
   if(l.current_batch_id&&(!batch||batch.course_id!==c.id))throw new BridgeError(409,'Learner batch no longer matches course. Review required.');
   // Include finalized marks from current cohort only; historic cohort transfers require separate review.
   const marks=batch?await client.query<{session_id:number;session_code:string;session_date:string;session_title:string;status:string;attendance_submitted_at:string}>(`SELECT s.id AS session_id,s.session_code,s.session_date,s.session_title,a.status,s.attendance_submitted_at
     FROM attendance a JOIN class_sessions s ON s.id=a.session_id WHERE a.learner_id=? AND s.batch_id=? AND s.course_id=? AND s.attendance_submitted=1 AND s.session_status<>'Cancelled' ORDER BY s.session_date DESC,s.id DESC`,[l.id,batch.id,c.id]):[];
   const next=batch?await client.queryOne<{session_code:string;session_date:string;start_time:string;end_time:string;session_title:string}>(`SELECT session_code,session_date,start_time,end_time,session_title FROM class_sessions WHERE batch_id=? AND session_date>=DATE_FORMAT(CONVERT_TZ(UTC_TIMESTAMP(),'+00:00','+05:30'),'%Y-%m-%d') AND session_status='Scheduled' ORDER BY session_date,start_time LIMIT 1`,[batch.id]):null;
-  res.json({state:'linked',crm_enrolment_id:i.id,course_code:i.code,wp_course_id:i.wpCourse,trainer_course_id:c.id,trainer_learner_id:l.id,enrollment_status:l.enrollment_status,batch:batch||null,next_session:next||null,attendance:{...summarizeAttendance(marks),recent:marks.slice(0,20)},observed_at:new Date().toISOString()});
+  res.json({state:'linked',...responseIdentity(i),trainer_course_id:c.id,trainer_learner_id:l.id,enrollment_status:l.enrollment_status,batch:batch||null,next_session:next||null,attendance:{...summarizeAttendance(marks),recent:marks.slice(0,20)},observed_at:new Date().toISOString()});
 }));
 // Never runs on a timer and never moves an existing learner into a different course/batch.
 // CRM is responsible for checking verified positive payment and admission eligibility.
@@ -131,18 +134,30 @@ router.post('/enrol',handler(async(req,res)=>{
     if(!b||b.course_id!==c.id||!['Upcoming','Active','Ongoing','Running'].includes(b.batch_status)||b.training_mode!==mode||b.enrollment_status_override==='Closed')throw new BridgeError(409,'Choose a compatible open batch with an active trainer.');
     const existing=await linkedLearner(tx,i,c.id,true);
     if(existing){if(existing.current_batch_id!==batchId||!existing.is_active||existing.phone.replace(/[\s()-]/g,'')!==phone)throw new BridgeError(409,'Existing learner requires reconciliation; not changed.');return {id:existing.id,created:false};}
-    // A different admission with the same contact is not overwritten (multi-course needs dedicated identity model).
-    const conflicting=await tx.queryOne<{id:number}>('SELECT id FROM learners WHERE LOWER(email)=? OR phone=? LIMIT 1 FOR UPDATE',[email,phone]);
-    if(conflicting)throw new BridgeError(409,'Contact already exists under another learner or admission. Review needed.');
+    // Only a verified explicit package can repeat a contact across different course rows.
+    if(i.packageId){
+      const groups=await tx.query<{crm_package_id:string;email:string;phone:string;full_name:string}>(
+        'SELECT crm_package_id,email,phone,full_name FROM crm_trainer_package_identity WHERE crm_package_id=? OR LOWER(email)=? OR phone=? FOR UPDATE',[i.packageId,email,phone]);
+      if(groups.length>1 || (groups.length===1&&(groups[0].crm_package_id!==i.packageId || groups[0].email.toLowerCase()!==email || groups[0].phone!==phone || groups[0].full_name!==name)))
+        throw new BridgeError(409,'Package identity conflicts with another student. No records changed.');
+      const contacts=await tx.query<{id:number;crm_package_id:string|null;email:string;phone:string;course_id:number;deleted_at:string|null}>(
+        'SELECT id,crm_package_id,email,phone,course_id,deleted_at FROM learners WHERE LOWER(email)=? OR phone=? FOR UPDATE',[email,phone]);
+      if(contacts.some(l=>l.crm_package_id!==i.packageId||l.email.toLowerCase()!==email||l.phone!==phone||Number(l.course_id)===Number(c.id)||!!l.deleted_at))
+        throw new BridgeError(409,'A learner or course conflicts with this package. Review needed.');
+      if(!groups.length)await tx.execute('INSERT INTO crm_trainer_package_identity(crm_package_id,email,phone,full_name) VALUES (?,?,?,?)',[i.packageId,email,phone,name]);
+    }else{
+      const conflicting=await tx.queryOne<{id:number}>('SELECT id FROM learners WHERE LOWER(email)=? OR phone=? LIMIT 1 FOR UPDATE',[email,phone]);
+      if(conflicting)throw new BridgeError(409,'Contact already exists under another learner or admission. Review needed.');
+    }
     const count=await tx.queryOne<{n:number}>('SELECT COUNT(*) AS n FROM batch_students WHERE batch_id=? AND is_current=1',[batchId]);
     if(!isOpenBatch(b,Number(count?.n||0)))throw new BridgeError(409,'Batch is full or enrollment is closed.');
-    const ins=await tx.execute(`INSERT INTO learners(student_id,full_name,email,phone,course_id,current_batch_id,enrollment_date,enrollment_status,preferred_language,training_mode,main_trainer_id,co_trainer_id,mentor_id,internal_remarks,is_active)
-      VALUES (?,?,?,?,?,?,?,'Active',?,?,?,?,?,'Imported from verified CRM admission; no Trainer login created.',1)`,[i.key,name,email,phone,c.id,batchId,admissionDate,b.preferred_language,mode,b.main_trainer_id,b.co_trainer_id,b.mentor_id]);
+    const ins=await tx.execute(`INSERT INTO learners(student_id,full_name,email,phone,course_id,current_batch_id,enrollment_date,enrollment_status,preferred_language,training_mode,main_trainer_id,co_trainer_id,mentor_id,internal_remarks,is_active,crm_package_id,crm_contact_slot)
+      VALUES (?,?,?,?,?,?,?,'Active',?,?,?,?,?,'Imported from verified CRM admission; no Trainer login created.',1,?,?)`,[i.key,name,email,phone,c.id,batchId,admissionDate,b.preferred_language,mode,b.main_trainer_id,b.co_trainer_id,b.mentor_id,i.packageId,i.packageId?'package:'+i.packageId+':'+c.id:'standalone']);
     await tx.execute("INSERT INTO batch_students(batch_id,learner_id,assigned_at,is_current,status_in_batch) VALUES (?,?,?,1,'Enrolled')",[batchId,ins.insertId,new Date().toISOString()]);
-    await tx.execute("INSERT INTO audit_logs(action,entity_type,entity_id,new_value_json) VALUES ('CRM_BRIDGE_ENROL','learners',?,?)",[ins.insertId,JSON.stringify({crm_enrolment_id:i.id,course_code:i.code,batch_id:batchId})]);
+    await tx.execute("INSERT INTO audit_logs(action,entity_type,entity_id,new_value_json) VALUES ('CRM_BRIDGE_ENROL','learners',?,?)",[ins.insertId,JSON.stringify({crm_enrolment_id:i.id,course_code:i.code,batch_id:batchId,crm_package_id:i.packageId})]);
     return {id:ins.insertId,created:true};
   });
-  res.json({state:'linked',crm_enrolment_id:i.id,course_code:i.code,wp_course_id:i.wpCourse,trainer_learner_id:result.id,created:result.created});
+  res.json({state:'linked',...responseIdentity(i),trainer_learner_id:result.id,created:result.created});
 }));
 return router;
 }

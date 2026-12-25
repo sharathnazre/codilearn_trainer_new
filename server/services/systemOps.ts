@@ -93,6 +93,40 @@ export const MIGRATION_CATALOG: MigrationDef[] = [
       }
     },
   },
+  {
+    version: '2026_12_26_006',
+    description: 'Add shared CRM package learner identity and unique course memberships',
+    isDestructive: false,
+    reversible: false,
+    checksum: 'sha256:crm-package-006',
+    up: async () => {
+      await db.execute(`CREATE TABLE IF NOT EXISTS crm_trainer_package_identity (
+        crm_package_id VARCHAR(18) PRIMARY KEY,
+        email VARCHAR(191) NOT NULL UNIQUE,
+        phone VARCHAR(40) NOT NULL UNIQUE,
+        full_name VARCHAR(150) NOT NULL,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
+      await ensureColumn('learners','crm_package_id','VARCHAR(18) NULL');
+      await ensureColumn('learners','crm_contact_slot',"VARCHAR(80) NOT NULL DEFAULT 'standalone'");
+      // Replace global learner contact uniqueness with per-course uniqueness. A
+      // shared package identity separately authenticates contact ownership.
+      const existing=await db.query<{INDEX_NAME:string;cols:string}>(
+        `SELECT INDEX_NAME,GROUP_CONCAT(COLUMN_NAME ORDER BY SEQ_IN_INDEX) AS cols
+           FROM INFORMATION_SCHEMA.STATISTICS WHERE TABLE_SCHEMA=DATABASE()
+           AND TABLE_NAME='learners' AND NON_UNIQUE=0 GROUP BY INDEX_NAME`);
+      const old=existing.filter(i=>['email','phone'].includes(i.cols));
+      if (!existing.some(i=>i.cols==='email,crm_contact_slot')) await db.execute('ALTER TABLE learners ADD UNIQUE KEY uq_learner_email_slot(email,crm_contact_slot)');
+      if (!existing.some(i=>i.cols==='phone,crm_contact_slot')) await db.execute('ALTER TABLE learners ADD UNIQUE KEY uq_learner_phone_slot(phone,crm_contact_slot)');
+      if (!existing.some(i=>i.cols==='email,course_id')) await db.execute('ALTER TABLE learners ADD UNIQUE KEY uq_learner_email_course(email,course_id)');
+      if (!existing.some(i=>i.cols==='phone,course_id')) await db.execute('ALTER TABLE learners ADD UNIQUE KEY uq_learner_phone_course(phone,course_id)');
+      if (!existing.some(i=>i.cols==='crm_package_id,course_id')) await db.execute('ALTER TABLE learners ADD UNIQUE KEY uq_learner_package_course(crm_package_id,course_id)');
+      for(const i of old){
+        if(!/^[a-zA-Z0-9_]+$/.test(i.INDEX_NAME))throw new Error('Unexpected legacy index name.');
+        await db.execute('ALTER TABLE learners DROP INDEX `'+i.INDEX_NAME+'`');
+      }
+    },
+  },
 ];
 
 export async function getLatestSchemaVersion(): Promise<string> {
@@ -338,6 +372,7 @@ const BACKUP_TABLES = [
   'course_modules',
   'course_topics',
   'batches',
+  'crm_trainer_package_identity',
   'learners',
   'batch_students',
   'class_sessions',
@@ -485,6 +520,10 @@ export async function restoreBackupSnapshot(filename: string, actor: string) {
     throw new Error('Invalid backup snapshot structure.');
   }
 
+  if(!Object.hasOwn(parsed.tables,'crm_trainer_package_identity')){
+    const existing=await db.queryOne<{n:number}>('SELECT COUNT(*) AS n FROM crm_trainer_package_identity');
+    if(Number(existing?.n||0)>0)throw new Error('This older backup predates course packages. Resolve package records before restoring.');
+  }
   // Always preserve current database state right before restore
   const safety = await createBackupSnapshot(actor, 'pre_restore');
 
