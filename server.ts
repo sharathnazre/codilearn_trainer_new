@@ -15,6 +15,7 @@ import {
 } from './server/db.ts';
 import { ensureRbacAndSidebarSeeded, ensureBaseRoles } from './server/seed.ts';
 import { bootstrapOwnerFromEnvironment } from './server/bootstrapOwner.ts';
+import { runTrainerOperationalMaintenance } from './server/operationalReset.ts';
 import authRoutes from './server/routes/authRoutes.ts';
 import learnerRoutes from './server/routes/learnerRoutes.ts';
 import batchRoutes from './server/routes/batchRoutes.ts';
@@ -75,6 +76,7 @@ async function ensureDatabaseInitialized(): Promise<boolean> {
       await bootstrapOwnerFromEnvironment();
       const migResult = await applyPendingNonDestructiveMigrations('system_startup');
       await ensureInstallLockIfSeeded();
+      await runTrainerOperationalMaintenance();
       setDatabaseStatus(true, null);
       console.log(
         `[codiLearn DB] Connected to MySQL (${conn.version || 'MySQL'}, schema=${migResult.currentSchemaVersion}, appliedOnBoot=${migResult.applied.length}).`
