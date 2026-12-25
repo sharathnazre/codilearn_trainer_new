@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { ArrowLeft, Camera, Edit3, Save, Upload, X } from 'lucide-react';
 import { apiFetch, downloadAuthenticatedFile } from '../lib/api';
+import { LmsProgressSnapshot } from './LmsProgressSnapshot';
 import { AuthAvatar } from './AuthAvatar';
 import { hasClientPermission, type AppView, type AuthUser } from '../types';
 
@@ -273,6 +274,7 @@ export function LearnerProfileView({ user, learnerId, initialTab, onNavigate, on
                 <MiniStat label="Course Progress" value={`${m.courseProgressPct}%`} />
               </div>
 
+              <LmsProgressSnapshot key={learnerId} learnerId={learnerId} />
               <div className="pt-4 border-t border-slate-100">
                 <div className="flex items-center justify-between text-xs font-medium text-slate-700 mb-2">
                   <span>Syllabus Completion</span>
