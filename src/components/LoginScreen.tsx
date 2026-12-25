@@ -1,61 +1,16 @@
 import React, { useState } from 'react';
-import { ArrowRight, Lock, Mail, ShieldCheck, Users } from 'lucide-react';
+import { ArrowRight, Lock, Mail, ShieldCheck } from 'lucide-react';
 import { apiFetch, setAuthToken } from '../lib/api';
-import type { AuthUser, RoleKey } from '../types';
+import type { AuthUser } from '../types';
 
 interface LoginScreenProps {
   onAuthenticated: (user: AuthUser) => void;
 }
 
-const DEMO_ROLES: Array<{
-  role: RoleKey;
-  title: string;
-  person: string;
-  email: string;
-  scope: string;
-}> = [
-  {
-    role: 'admin',
-    title: 'Admin',
-    person: 'Ananya Rao',
-    email: 'admin@codilearn.com',
-    scope: 'Full platform, learners, batches, syllabi, reports, settings',
-  },
-  {
-    role: 'main_trainer',
-    title: 'Main Trainer',
-    person: 'Karthik Varma',
-    email: 'karthik@codilearn.com',
-    scope: 'Assigned batches, sessions, attendance, topics, grading',
-  },
-  {
-    role: 'co_trainer',
-    title: 'Co-Trainer',
-    person: 'Ravi Teja',
-    email: 'ravi@codilearn.com',
-    scope: 'Assigned sessions, practical labs, co-taught topic attribution',
-  },
-  {
-    role: 'mentor',
-    title: 'Mentor',
-    person: 'Sanjay Kulkarni',
-    email: 'sanjay@codilearn.com',
-    scope: 'Assigned learners, missed topics, follow-up notes & alerts',
-  },
-  {
-    role: 'student',
-    title: 'Student / Learner',
-    person: 'Arjun Reddy',
-    email: 'arjun.reddy@student.codilearn.com',
-    scope: 'Personal schedule, attendance, topics, assignments & results',
-  },
-];
-
 export function LoginScreen({ onAuthenticated }: LoginScreenProps) {
-  const [email, setEmail] = useState('admin@codilearn.com');
-  const [password, setPassword] = useState('CodiLearn@2026');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
-  const [switchingRole, setSwitchingRole] = useState<RoleKey | null>(null);
   const [error, setError] = useState('');
 
   async function handleSubmit(e: React.FormEvent) {
@@ -76,28 +31,11 @@ export function LoginScreen({ onAuthenticated }: LoginScreenProps) {
     }
   }
 
-  async function handleQuickSwitch(role: RoleKey) {
-    setError('');
-    setSwitchingRole(role);
-    try {
-      const res = await apiFetch<{ token: string; user: AuthUser }>('/api/auth/demo-switch', {
-        method: 'POST',
-        body: JSON.stringify({ role }),
-      });
-      setAuthToken(res.token);
-      onAuthenticated(res.user);
-    } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Unable to switch role');
-    } finally {
-      setSwitchingRole(null);
-    }
-  }
-
   return (
     <div className="min-h-screen bg-slate-50 flex flex-col justify-center py-10 px-4 sm:px-6 lg:px-8">
-      <div className="max-w-5xl w-full mx-auto grid grid-cols-1 lg:grid-cols-12 gap-8 items-stretch">
+      <div className="max-w-md w-full mx-auto">
         {/* Left: Standard Email/Password Sign-In */}
-        <div className="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-8 flex flex-col justify-between">
+        <div className="bg-white border border-slate-200 rounded-xl p-8 flex flex-col justify-between">
           <div>
             <div className="flex items-center gap-2.5 mb-8">
               <div className="w-9 h-9 rounded-lg bg-orange-600 text-white font-display font-bold flex items-center justify-center text-base">
@@ -168,58 +106,10 @@ export function LoginScreen({ onAuthenticated }: LoginScreenProps) {
               <ShieldCheck className="w-4 h-4 text-blue-600" />
               Role-based access enforced
             </span>
-            <span className="font-mono">CodiLearn@2026</span>
           </div>
         </div>
 
-        {/* Right: Quick Demo Role Switcher */}
-        <div className="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-8 flex flex-col justify-between">
-          <div>
-            <div className="flex items-center justify-between mb-4">
-              <div>
-                <h2 className="font-display text-lg font-bold text-slate-900">Quick Demo Role Switcher</h2>
-                <p className="text-sm text-slate-600">
-                  Launch directly into any of the five operational portals with realistic pre-loaded data.
-                </p>
-              </div>
-              <Users className="w-5 h-5 text-slate-400 shrink-0" />
-            </div>
 
-            <div className="divide-y divide-slate-100 border border-slate-200 rounded-lg overflow-hidden">
-              {DEMO_ROLES.map((item) => {
-                const isBusy = switchingRole === item.role;
-                return (
-                  <button
-                    key={item.role}
-                    type="button"
-                    onClick={() => handleQuickSwitch(item.role)}
-                    disabled={switchingRole !== null}
-                    className="w-full text-left px-4 py-3.5 bg-white hover:bg-slate-50 transition-colors flex items-center justify-between gap-4 cursor-pointer"
-                  >
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
-                        <span>{item.title}</span>
-                        <span className="text-slate-300" aria-hidden="true">·</span>
-                        <span className="font-normal text-slate-700">{item.person}</span>
-                      </div>
-                      <div className="text-xs text-slate-500 mt-0.5 truncate">
-                        {item.email} · {item.scope}
-                      </div>
-                    </div>
-                    <span className="shrink-0 px-3 py-1.5 text-xs font-semibold text-blue-600 bg-blue-50 rounded-md whitespace-nowrap">
-                      {isBusy ? 'Opening...' : 'Enter Portal'}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          <div className="mt-6 pt-4 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
-            <span>Target Hostinger URL: trainer.codilearn.com</span>
-            <span>PHP 8.2 + MySQL export included inside Admin Settings</span>
-          </div>
-        </div>
       </div>
     </div>
   );
