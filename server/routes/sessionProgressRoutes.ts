@@ -228,7 +228,7 @@ router.get(
     const stats = {
       totalTrainers: Number(totalTrainersRow?.c || 0),
       activeBatches: batchOverview.filter((b) => b.batch_status === 'Active').length,
-      totalActiveLearners: learnersEnriched.filter((l) => l.enrollment_status === 'Active').length,
+      totalActiveLearners: new Set(learnersEnriched.filter((l) => l.enrollment_status === 'Active').map(l=>l.crm_package_id?'package:'+String(l.crm_package_id):'learner:'+String(l.id))).size,
       totalCourses: Number(totalCoursesRow?.c || 0),
       sessionsConducted: sessions.filter((s) => s.session_status === 'Completed').length,
       upcomingSessions: sessions.filter((s) => s.session_status === 'Scheduled' && String(s.session_date) >= today).length,

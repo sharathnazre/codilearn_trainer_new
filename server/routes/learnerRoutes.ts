@@ -684,9 +684,21 @@ router.patch(
     }
 
     const body = req.body || {};
+    if(existing.crm_package_id){
+      const sharedFields:[string,string][]=[['fullName','full_name'],['email','email'],['phone','phone'],['courseId','course_id']];
+      for(const [prop,col] of sharedFields)if(body[prop]!==undefined&&String(body[prop]).trim()!==String(existing[col]??'').trim()){
+        res.status(409).json({error:'Shared identity and course are managed by the CRM package. Edit the classroom batch instead.'});return;
+      }
+    }
+
 
     try {
       await withTransaction(async (tx) => {
+        if(!existing.crm_package_id&&(body.email||body.phone)){
+          const email=String(body.email||existing.email).trim().toLowerCase(),phone=String(body.phone||existing.phone).trim();
+          const conflicts=await tx.queryOne('SELECT id FROM learners WHERE id<>? AND (LOWER(email)=? OR phone=?) LIMIT 1 FOR UPDATE',[learnerId,email,phone]);
+          if(conflicts)throw new Error('Duplicate learner email or phone.');
+        }
         const requestedBatchId = body.transferBatchId !== undefined ? body.transferBatchId : body.batchId;
         if (requestedBatchId !== undefined && Number(requestedBatchId || 0) !== Number(existing.current_batch_id || 0)) {
           if (requestedBatchId) {
@@ -701,6 +713,7 @@ router.patch(
               newBatchId,
             ]);
             if (!newBatch) throw new Error('Target batch not found');
+            if(existing.crm_package_id&&Number(newBatch.course_id)!==Number(existing.course_id))throw new Error('Package course members may transfer only within their own course.');
 
             await tx.execute(
               `UPDATE batch_students
