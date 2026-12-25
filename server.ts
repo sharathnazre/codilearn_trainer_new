@@ -22,6 +22,8 @@ import batchRoutes from './server/routes/batchRoutes.ts';
 import curriculumStaffRoutes from './server/routes/curriculumStaffRoutes.ts';
 import sessionProgressRoutes from './server/routes/sessionProgressRoutes.ts';
 import systemRoutes from './server/routes/systemRoutes.ts';
+import crmBridgeRoutes from './server/routes/crmBridgeRoutes.ts';
+import lmsSnapshotRoutes from './server/routes/lmsSnapshotRoutes.ts';
 import { applyPendingNonDestructiveMigrations, ensureInstallLockIfSeeded } from './server/services/systemOps.ts';
 
 function readCliArg(name: string): string | undefined {
@@ -190,9 +192,13 @@ async function startServer() {
     next();
   });
 
+  // Dedicated server-to-server CRM bridge (disabled unless explicitly configured).
+  app.use('/api/crm-bridge/v1', crmBridgeRoutes);
+
   // Mount API routes
   app.use('/api/auth', authRoutes);
   app.use('/api', authRoutes); // exposes /api/search, /api/notifications, /api/settings, /api/audit-logs, /api/hostinger/*
+  app.use('/api',lmsSnapshotRoutes);
   app.use('/api/learners', learnerRoutes);
   app.use('/api/batches', batchRoutes);
   app.use('/api', curriculumStaffRoutes);
