@@ -15,6 +15,7 @@ import {
   requireRoles,
   revokeSessionToken,
 } from '../auth.ts';
+import { isNewPasswordAllowed, isDemoPassword } from '../passwordPolicy.ts';
 import { getSettingsMap } from '../domainHelpers.ts';
 import { buildHostingerPackageFiles, generateHostingerZipBuffer } from '../hostingerPackager.ts';
 import { DEFAULT_MODULES, DEFAULT_SIDEBAR_ITEMS } from '../seed.ts';
@@ -44,7 +45,7 @@ router.post(
       [identifier, identifier]
     );
 
-    if (!row || Number(row.is_active) !== 1 || !verifyPassword(password, row.password_hash)) {
+    if (!row || Number(row.is_active) !== 1 || isDemoPassword(password) || !verifyPassword(password, row.password_hash)) {
       recordLoginFailure(rateKey);
       res.status(401).json({ error: 'Invalid credentials or inactive account.' });
       return;
@@ -64,50 +65,8 @@ router.post(
   })
 );
 
-router.post(
-  '/demo-switch',
-  asyncHandler(async (req, res) => {
-    const roleKey = String(req.body?.role || '');
-    const targetEmailMap: Record<string, string> = {
-      admin: 'admin@codilearn.com',
-      main_trainer: 'karthik@codilearn.com',
-      co_trainer: 'ravi@codilearn.com',
-      mentor: 'sanjay@codilearn.com',
-      student: 'arjun.reddy@student.codilearn.com',
-    };
-
-    let row: { id: number } | undefined;
-    if (targetEmailMap[roleKey]) {
-      row = await db.queryOne<{ id: number }>(
-        'SELECT id FROM users WHERE email = ? AND is_active = 1',
-        [targetEmailMap[roleKey]]
-      );
-    } else {
-      row = await db.queryOne<{ id: number }>(
-        `SELECT u.id FROM users u
-         JOIN user_roles r ON r.id = u.role_id
-         WHERE r.role_key = ? AND u.is_active = 1 LIMIT 1`,
-        [roleKey]
-      );
-    }
-
-    if (!row) {
-      res.status(404).json({ error: 'Demo user for this role was not found.' });
-      return;
-    }
-
-    const user = await loadAuthUser(row.id);
-    if (!user) {
-      res.status(403).json({ error: 'Demo account unavailable.' });
-      return;
-    }
-
-    await db.execute('UPDATE users SET last_login_at = NOW() WHERE id = ?', [row.id]);
-    const token = createSessionToken(user.id);
-    await logAudit(user.id, 'DEMO_ROLE_SWITCH', 'users', user.id, null, { role: user.role }, req.ip || '');
-    res.json({ token, user });
-  })
-);
+// Production never allows identity selection without authenticating.
+router.post('/demo-switch', (_req, res) => { res.status(404).json({ error: 'Not found.' }); });
 
 router.post('/logout', requireAuth, (req: AuthedRequest, res) => {
   const header = req.headers.authorization || '';
@@ -290,7 +249,7 @@ router.post(
     const fullName = String(b.fullName || '').trim();
     const email = String(b.email || '').trim().toLowerCase();
     const username = String(b.username || email.split('@')[0] || '').trim().toLowerCase();
-    const password = String(b.password || 'CodiLearn@2026');
+    const password = String(b.password || '');
     const roleId = Number(b.roleId);
     const isActive = b.isActive === false || b.isActive === 0 ? 0 : 1;
     const linkProfileType = String(b.linkProfileType || 'none');
@@ -300,6 +259,8 @@ router.post(
       res.status(400).json({ error: 'Full Name, Email, and Role are required.' });
       return;
     }
+
+    if (!isNewPasswordAllowed(password)) { res.status(400).json({ error: 'Set a unique password of at least 12 characters.' }); return; }
 
     const dup = await db.queryOne<{ id: number }>('SELECT id FROM users WHERE LOWER(email) = ?', [email]);
     if (dup) {
@@ -361,6 +322,7 @@ router.patch(
       return;
     }
     const b = req.body || {};
+    if (b.newPassword !== undefined && !isNewPasswordAllowed(String(b.newPassword))) { res.status(400).json({ error: 'Set a unique password of at least 12 characters.' }); return; }
 
     try {
       await withTransaction(async (tx) => {
@@ -383,7 +345,7 @@ router.patch(
           ]
         );
 
-        if (b.newPassword && String(b.newPassword).length >= 6) {
+        if (b.newPassword !== undefined) {
           await tx.execute('UPDATE users SET password_hash = ? WHERE id = ?', [hashPassword(String(b.newPassword)), userId]);
         }
 

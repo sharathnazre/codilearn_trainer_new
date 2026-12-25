@@ -11,6 +11,7 @@ import {
   requireAuth,
   requirePermission,
 } from '../auth.ts';
+import { isNewPasswordAllowed, inaccessiblePassword } from '../passwordPolicy.ts';
 import { computeLearnerMetrics, getReferenceDate } from '../domainHelpers.ts';
 
 const router = Router();
@@ -1162,15 +1163,16 @@ router.post(
         const roleRow = await tx.queryOne<{ id: number }>('SELECT id FROM user_roles WHERE role_key = ?', [trainerType]);
         if (!roleRow) throw new Error(`Role ${trainerType} missing`);
         const username = String(b.username || email.split('@')[0]).trim().toLowerCase();
-        const password = String(b.password || 'CodiLearn@2026');
-        const accountStatus = b.status === 'Inactive' ? 0 : 1;
+        const password = String(b.password || '');
+        if (password && !isNewPasswordAllowed(password)) throw new Error('Set a unique password of at least 12 characters or leave blank to create an inactive account.');
+        const accountStatus = b.status === 'Inactive' || !password ? 0 : 1;
 
         const existingUser = await tx.queryOne<{ id: number }>('SELECT id FROM users WHERE LOWER(email) = ?', [email]);
         let userId = existingUser?.id;
         if (!userId) {
           const insU = await tx.execute(
             'INSERT INTO users (email, username, password_hash, full_name, role_id, is_active) VALUES (?, ?, ?, ?, ?, ?)',
-            [email, username, hashPassword(password), fullName, roleRow.id, accountStatus]
+            [email, username, hashPassword(password || inaccessiblePassword()), fullName, roleRow.id, accountStatus]
           );
           userId = insU.insertId;
         }
@@ -1510,8 +1512,8 @@ router.post(
         let uid = existingUser?.id;
         if (!uid) {
           const insU = await tx.execute(
-            'INSERT INTO users (email, username, password_hash, full_name, role_id, is_active) VALUES (?, ?, ?, ?, ?, 1)',
-            [email, email.split('@')[0], hashPassword('CodiLearn@2026'), fullName, roleRow.id]
+            'INSERT INTO users (email, username, password_hash, full_name, role_id, is_active) VALUES (?, ?, ?, ?, ?, 0)',
+            [email, email.split('@')[0], hashPassword(inaccessiblePassword()), fullName, roleRow.id]
           );
           uid = insU.insertId;
         }
@@ -1587,9 +1589,11 @@ router.post(
         const existingU = await tx.queryOne<{ id: number }>('SELECT id FROM users WHERE LOWER(email) = ?', [email]);
         let userId = existingU?.id;
         if (!userId) {
+          const password = String(b.password || '');
+          if (password && !isNewPasswordAllowed(password)) throw new Error('Set a unique password of at least 12 characters or leave blank to create an inactive account.');
           const insU = await tx.execute(
-            'INSERT INTO users (email, username, password_hash, full_name, role_id, is_active) VALUES (?, ?, ?, ?, ?, 1)',
-            [email, String(b.username || email.split('@')[0]), hashPassword(String(b.password || 'CodiLearn@2026')), fullName, roleRow.id]
+            'INSERT INTO users (email, username, password_hash, full_name, role_id, is_active) VALUES (?, ?, ?, ?, ?, ?)',
+            [email, String(b.username || email.split('@')[0]), hashPassword(password || inaccessiblePassword()), fullName, roleRow.id, password ? 1 : 0]
           );
           userId = insU.insertId;
         }

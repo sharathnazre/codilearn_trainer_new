@@ -1,3 +1,4 @@
+import { isNewPasswordAllowed } from '../passwordPolicy.ts';
 import { Router } from 'express';
 import { type AuthedRequest, logAudit, requireAuth, requireRoles } from '../auth.ts';
 import { asyncHandler, db, hashPassword, testMysqlConnection, withTransaction } from '../db.ts';
@@ -125,8 +126,8 @@ router.post(
       const password = String(b.password || '');
       const confirmPassword = String(b.confirmPassword || '');
 
-      if (!fullName || !email || !username || password.length < 8) {
-        res.status(400).json({ error: 'Name, email, username, and an 8+ character password are required.' });
+      if (!fullName || !email || !username || !isNewPasswordAllowed(password)) {
+        res.status(400).json({ error: 'Name, email, username, and a unique 12+ character password are required.' });
         return;
       }
       if (password !== confirmPassword) {
