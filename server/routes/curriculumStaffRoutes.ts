@@ -300,8 +300,13 @@ router.post(
           continue;
         }
 
-        const monthsMatch = durationLabel.match(/\d+/);
-        const months = monthsMatch ? Number(monthsMatch[0]) : 6;
+        const durationMatch = durationLabel.match(/^(\d+)\s*(weeks?|months?)?\b/i);
+        const count = durationMatch ? Number(durationMatch[1]) : 6;
+        const months = durationMatch?.[2]?.toLowerCase().startsWith('week') ? Math.max(1,Math.ceil(count/4.345)) : count;
+        if(!Number.isInteger(months)||months<1||months>60){
+          errors.push({row:i+1,reason:'Valid duration (weeks or months, up to 60 months) required.'});
+          continue;
+        }
 
         const ins = await tx.execute(
           'INSERT INTO courses (course_code, name, short_label, description, duration_label, duration_months, course_type, is_active) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
