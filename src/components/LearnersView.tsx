@@ -24,6 +24,7 @@ interface LearnersViewProps {
 interface LearnerRow {
   id: number;
   student_id: string;
+  crm_package_id?: string | null;
   full_name: string;
   email: string;
   phone: string;
@@ -344,7 +345,7 @@ export function LearnersView({ user, onNavigate, onToast }: LearnersViewProps) {
               ) : (
                 learners.map((l) => (
                   <tr key={l.id} className="hover:bg-slate-50/80 transition-colors">
-                    <td className="px-3 py-2.5 font-mono text-slate-600 tabular-nums">{l.student_id}</td>
+                    <td className="px-3 py-2.5 font-mono text-slate-600 tabular-nums">{l.student_id}{l.crm_package_id&&<div className="text-[10px] text-indigo-600">Package CRM-{l.crm_package_id}</div>}</td>
                     <td className="px-3 py-2.5">
                       <div className="flex items-center gap-2.5">
                         <AuthAvatar photo={l.profile_photo} name={l.full_name} size="sm" />
@@ -440,7 +441,7 @@ export function LearnersView({ user, onNavigate, onToast }: LearnersViewProps) {
                       >
                         {l.full_name}
                       </button>
-                      <div className="text-[11px] font-mono text-slate-500">{l.student_id}</div>
+                      <div className="text-[11px] font-mono text-slate-500">{l.student_id}{l.crm_package_id&&<span className="ml-2 text-indigo-600">Package CRM-{l.crm_package_id}</span>}</div>
                     </div>
                   </div>
                   <span className={`font-semibold shrink-0 ${l.enrollment_status === 'Inactive' || l.enrollment_status === 'Cancelled' ? 'text-red-600' : 'text-emerald-700'}`}>
