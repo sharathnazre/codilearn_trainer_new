@@ -1,7 +1,8 @@
 import { db, type DbClient, withTransaction } from './db.ts';
+import { trainingCalendarDay } from './batchEnrollmentWindow.ts';
 
 export function getReferenceDate(): string {
-  return new Date().toISOString().slice(0, 10);
+  return trainingCalendarDay();
 }
 
 export function diffDays(fromYmd: string, toYmd: string): number {

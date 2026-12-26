@@ -48,6 +48,8 @@ interface BatchItem {
   description: string;
   training_mode: string;
   max_capacity: number;
+  enrollment_start_date: string;
+  enrollment_closing_date: string;
   class_start_date: string;
   expected_completion_date: string;
   class_days: string;
@@ -74,17 +76,17 @@ const BATCH_IMPORT_SPEC: ImportTemplateSpec = {
   title: 'Bulk Import Batches',
   subtitle: 'Upload an Excel (.xlsx) or CSV (.csv) file to create batches with trainer assignments.',
   templateFilename: 'codilearn-batches-template.csv',
-  headers: ['Batch Name', 'Batch Code', 'Course', 'Main Trainer', 'Co-Trainer', 'Start Date', 'Expected End Date', 'Class Days', 'Start Time', 'End Time', 'Capacity', 'Mode', 'Status'],
+  headers: ['Batch Name', 'Batch Code', 'Course', 'Main Trainer', 'Co-Trainer', 'Start Date', 'Expected End Date', 'Enrollment Opens', 'Enrollment Closes', 'Class Days', 'Start Time', 'End Time', 'Capacity', 'Mode', 'Status'],
   requiredColumns: ['Batch Name', 'Course', 'Main Trainer'],
   uniqueKeyColumn: 'Batch Code',
   sampleRows: [
-    ['Linux Cohort 05', 'CL-LNX-05', 'LNX-ADM', 'Karthik Varma', 'Sneha Reddy', '2026-12-20', '2027-04-20', 'Mon, Wed, Fri', '19:00', '21:00', '25', 'Online', 'Active'],
+    ['Linux Cohort 05', 'CL-LNX-05', 'LNX-ADM', 'Karthik Varma', 'Sneha Reddy', '2026-12-20', '2027-04-20', '2026-12-01', '2026-12-31', 'Mon, Wed, Fri', '19:00', '21:00', '25', 'Online', 'Active'],
   ],
 };
 
 export function BatchesView({ user, selectedBatchId, onNavigate, onToast }: BatchesViewProps) {
   const [batches, setBatches] = useState<BatchItem[]>([]);
-  const [courses, setCourses] = useState<Array<{ id: number; name: string; short_label: string }>>([]);
+  const [courses, setCourses] = useState<Array<{ id: number; name: string; short_label: string; is_active?: number }>>([]);
   const [trainers, setTrainers] = useState<Array<{ id: number; full_name: string; trainer_type: string }>>([]);
   const [mentors, setMentors] = useState<Array<{ id: number; full_name: string }>>([]);
 
@@ -831,7 +833,7 @@ function BatchFormModal({
   onError,
 }: {
   batch: BatchItem | null;
-  courses: Array<{ id: number; name: string; short_label: string }>;
+  courses: Array<{ id: number; name: string; short_label: string; is_active?: number }>;
   trainers: Array<{ id: number; full_name: string; trainer_type: string }>;
   mentors: Array<{ id: number; full_name: string }>;
   onClose: () => void;
@@ -841,6 +843,7 @@ function BatchFormModal({
   const mainTrainers = trainers.filter((t) => t.trainer_type === 'main_trainer');
   const coTrainers = trainers.filter((t) => t.trainer_type === 'co_trainer');
 
+  const today = new Date(Date.now()+330*60_000).toISOString().slice(0,10);
   const [form, setForm] = useState({
     batchName: batch?.batch_name || '',
     batchCode: batch?.batch_code || '',
@@ -848,7 +851,9 @@ function BatchFormModal({
     mainTrainerId: String(batch?.main_trainer_id || mainTrainers[0]?.id || ''),
     coTrainerId: batch?.co_trainer_id ? String(batch.co_trainer_id) : '',
     mentorId: batch?.mentor_id ? String(batch.mentor_id) : '',
-    classStartDate: batch?.class_start_date || new Date().toISOString().slice(0, 10),
+    classStartDate: batch?.class_start_date || today,
+    enrollmentStartDate: batch?.enrollment_start_date || today,
+    enrollmentClosingDate: batch?.enrollment_closing_date || today,
     expectedCompletionDate: batch?.expected_completion_date || '2027-06-30',
     classDays: batch?.class_days || 'Mon, Wed, Fri',
     startTime: batch?.start_time || '19:00',
@@ -928,7 +933,7 @@ function BatchFormModal({
               >
                 {courses.map((c) => (
                   <option key={c.id} value={c.id}>
-                    {c.name}
+                    {c.name}{Number(c.is_active)===0?' (inactive: activate to enroll in CRM)':''}
                   </option>
                 ))}
               </select>
@@ -954,7 +959,7 @@ function BatchFormModal({
                 required
                 type="date"
                 value={form.classStartDate}
-                onChange={(e) => setForm({ ...form, classStartDate: e.target.value })}
+                onChange={(e) => setForm({ ...form, classStartDate: e.target.value, enrollmentClosingDate: !batch && form.enrollmentClosingDate === form.classStartDate ? (e.target.value>today?e.target.value:today) : form.enrollmentClosingDate })}
                 className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg"
               />
             </div>
@@ -968,6 +973,19 @@ function BatchFormModal({
                 className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg"
               />
             </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-600 mb-1">Enrollment Opens *</label>
+              <input required type="date" value={form.enrollmentStartDate}
+                onChange={(e)=>setForm({...form,enrollmentStartDate:e.target.value})}
+                className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg" />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-600 mb-1">Enrollment Closes *</label>
+              <input required type="date" min={form.enrollmentStartDate} value={form.enrollmentClosingDate}
+                onChange={(e)=>setForm({...form,enrollmentClosingDate:e.target.value})}
+                className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg" />
+            </div>
+            <p className="sm:col-span-2 text-xs text-slate-500">CRM can select this batch only while enrollments are open, the mapped course and trainer are active, and seats are available. Edit the closing date to allow late admissions.</p>
             <div>
               <label className="block text-xs font-semibold text-slate-600 mb-1">Class Days *</label>
               <input
