@@ -14,7 +14,9 @@ import {
   requirePermission,
   requireRoles,
   revokeSessionToken,
+  revokeUserSessions,
 } from '../auth.ts';
+import { setUserArchived, UserArchiveError } from '../userArchive.ts';
 import { isNewPasswordAllowed, isDemoPassword } from '../passwordPolicy.ts';
 import { getSettingsMap } from '../domainHelpers.ts';
 import { buildHostingerPackageFiles, generateHostingerZipBuffer } from '../hostingerPackager.ts';
@@ -41,7 +43,7 @@ router.post(
     }
 
     const row = await db.queryOne<{ id: number; password_hash: string; is_active: number }>(
-      'SELECT id, password_hash, is_active FROM users WHERE LOWER(email) = ? OR LOWER(username) = ?',
+      'SELECT id, password_hash, is_active FROM users WHERE archived_at IS NULL AND (LOWER(email) = ? OR LOWER(username) = ?)',
       [identifier, identifier]
     );
 
@@ -211,9 +213,10 @@ router.get(
   '/users',
   requireAuth,
   requirePermission('settings', 'view'),
-  asyncHandler(async (_req, res) => {
+  asyncHandler(async (req, res) => {
+    const archived = req.query.archived === '1';
     const users = await db.query(
-      `SELECT u.id, u.email, u.username, u.full_name, u.role_id, u.is_active, u.last_login_at, u.created_at,
+      `SELECT u.id, u.email, u.username, u.full_name, u.role_id, u.is_active, u.last_login_at, u.created_at, u.archived_at,
               r.role_key, r.display_name as role_display_name,
               t.id as trainer_id, t.trainer_code, t.trainer_type,
               m.id as mentor_id, m.mentor_code,
@@ -223,6 +226,7 @@ router.get(
        LEFT JOIN trainers t ON t.user_id = u.id AND t.deleted_at IS NULL
        LEFT JOIN mentors m ON m.user_id = u.id AND m.deleted_at IS NULL
        LEFT JOIN learners l ON l.user_id = u.id AND l.deleted_at IS NULL
+       WHERE u.archived_at IS ${archived ? 'NOT NULL' : 'NULL'}
        ORDER BY u.id ASC`
     );
 
@@ -316,7 +320,7 @@ router.patch(
   requirePermission('settings', 'edit'),
   asyncHandler(async (req: AuthedRequest, res) => {
     const userId = Number(req.params.id);
-    const existing = await db.queryOne<Record<string, unknown>>('SELECT * FROM users WHERE id = ?', [userId]);
+    const existing = await db.queryOne<Record<string, unknown>>('SELECT * FROM users WHERE id = ? AND archived_at IS NULL', [userId]);
     if (!existing) {
       res.status(404).json({ error: 'User not found' });
       return;
@@ -326,6 +330,8 @@ router.patch(
 
     try {
       await withTransaction(async (tx) => {
+        const current = await tx.queryOne('SELECT id FROM users WHERE id = ? AND archived_at IS NULL FOR UPDATE', [userId]);
+        if (!current) throw new Error('Archived or missing user. Restore first.');
         await tx.execute(
           `UPDATE users
            SET full_name = COALESCE(?, full_name),
@@ -384,19 +390,31 @@ router.delete(
   requirePermission('settings', 'delete'),
   asyncHandler(async (req: AuthedRequest, res) => {
     const userId = Number(req.params.id);
-    if (userId === req.user!.id) {
-      res.status(400).json({ error: 'You cannot delete your own active admin account.' });
-      return;
+    try {
+      await withTransaction(tx => setUserArchived(tx, req.user!.id, userId, true, req.ip || ''));
+      revokeUserSessions(userId);
+      res.json({ ok: true, archived: true });
+    } catch (err) {
+      if (err instanceof UserArchiveError) { res.status(err.status).json({ error: err.message }); return; }
+      throw err;
     }
+  })
+);
 
-    await withTransaction(async (tx) => {
-      await tx.execute('UPDATE trainers SET user_id = NULL WHERE user_id = ?', [userId]);
-      await tx.execute('UPDATE mentors SET user_id = NULL WHERE user_id = ?', [userId]);
-      await tx.execute('UPDATE learners SET user_id = NULL WHERE user_id = ?', [userId]);
-      await tx.execute('UPDATE users SET is_active = 0 WHERE id = ?', [userId]);
-    });
-    await logAudit(req.user!.id, 'DEACTIVATE_USER', 'users', userId, null, { is_active: 0 }, req.ip || '');
-    res.json({ ok: true });
+router.post(
+  '/users/:id/restore',
+  requireAuth,
+  requirePermission('settings', 'delete'),
+  asyncHandler(async (req: AuthedRequest, res) => {
+    const userId = Number(req.params.id);
+    try {
+      await withTransaction(tx => setUserArchived(tx, req.user!.id, userId, false, req.ip || ''));
+      revokeUserSessions(userId);
+      res.json({ ok: true, archived: false });
+    } catch (err) {
+      if (err instanceof UserArchiveError) { res.status(err.status).json({ error: err.message }); return; }
+      throw err;
+    }
   })
 );
 
@@ -417,6 +435,8 @@ router.put(
   requirePermission('settings', 'edit'),
   asyncHandler(async (req: AuthedRequest, res) => {
     const userId = Number(req.params.id);
+    const target = await db.queryOne('SELECT id FROM users WHERE id = ? AND archived_at IS NULL', [userId]);
+    if (!target) { res.status(404).json({ error: 'User not found or archived' }); return; }
     const perms = Array.isArray(req.body?.permissions) ? req.body.permissions : [];
     await withTransaction(async (tx) => {
       await tx.execute('DELETE FROM user_permissions WHERE user_id = ?', [userId]);
