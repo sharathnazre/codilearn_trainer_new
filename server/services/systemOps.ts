@@ -127,6 +127,14 @@ export const MIGRATION_CATALOG: MigrationDef[] = [
       }
     },
   },
+  {
+    version: '2026_12_27_007',
+    description: 'Add reversible user account archive marker (preserve audit history)',
+    isDestructive: false,
+    reversible: false,
+    checksum: 'sha256:user-archive-007',
+    up: async () => { await ensureColumn('users', 'archived_at', 'DATETIME NULL'); },
+  },
 ];
 
 export async function getLatestSchemaVersion(): Promise<string> {

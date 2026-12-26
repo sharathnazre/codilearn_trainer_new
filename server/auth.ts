@@ -52,6 +52,10 @@ export function createSessionToken(userId: number): string {
   return token;
 }
 
+export function revokeUserSessions(userId: number): void {
+  for (const [token, entry] of activeSessions) if (entry.userId === userId) activeSessions.delete(token);
+}
+
 export function revokeSessionToken(token: string): void {
   activeSessions.delete(token);
 }
@@ -163,7 +167,7 @@ export async function loadAuthUser(userId: number): Promise<AuthUser | null> {
     `SELECT u.id, u.email, u.username, u.full_name, u.is_active, u.role_id, r.role_key, r.display_name
      FROM users u
      JOIN user_roles r ON r.id = u.role_id
-     WHERE u.id = ?`,
+     WHERE u.id = ? AND u.archived_at IS NULL`,
     [userId]
   );
 
