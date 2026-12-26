@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
@@ -23,6 +23,8 @@ export function UserManagementView({
   onToast: (type: 'success' | 'error' | 'info', text: string) => void;
 }) {
   const [users, setUsers] = useState<Array<Record<string, unknown>>>([]);
+  const [showArchived, setShowArchived] = useState(false);
+  const userLoad = useRef(0);
   const [roles, setRoles] = useState<Array<{ id: number; role_key: string; display_name: string }>>([]);
   const [unlinkedTrainers, setUnlinkedTrainers] = useState<Array<{ id: number; trainer_code: string; full_name: string }>>([]);
   const [unlinkedMentors, setUnlinkedMentors] = useState<Array<{ id: number; mentor_code: string; full_name: string }>>([]);
@@ -44,13 +46,15 @@ export function UserManagementView({
   const [newPassword, setNewPassword] = useState('');
 
   function load() {
+    const loadId = ++userLoad.current;
     apiFetch<{
       users: typeof users;
       unlinkedTrainers: typeof unlinkedTrainers;
       unlinkedMentors: typeof unlinkedMentors;
       unlinkedLearners: typeof unlinkedLearners;
-    }>('/api/users')
+    }>(showArchived ? '/api/users?archived=1' : '/api/users')
       .then((res) => {
+        if (loadId !== userLoad.current) return;
         setUsers(res.users);
         setUnlinkedTrainers(res.unlinkedTrainers || []);
         setUnlinkedMentors(res.unlinkedMentors || []);
@@ -65,7 +69,7 @@ export function UserManagementView({
 
   useEffect(() => {
     load();
-  }, []);
+  }, [showArchived]);
 
   function openCreate() {
     setEditingUser(null);
@@ -151,12 +155,23 @@ export function UserManagementView({
   }
 
   async function handleDeleteUser(u: Record<string, unknown>) {
+    if (!window.confirm('Move this login account to Archives? Access will be disabled and its profile links removed.')) return;
     try {
       await apiFetch(`/api/users/${u.id}`, { method: 'DELETE' });
       load();
-      onToast('success', 'User deactivated and unlinked from profile.');
+      onToast('success', 'User moved to Archives. Access disabled; audit retained.');
     } catch (err: unknown) {
       onToast('error', err instanceof Error ? err.message : 'Unable to delete user');
+    }
+  }
+
+  async function handleRestoreUser(u: Record<string, unknown>) {
+    try {
+      await apiFetch(`/api/users/${u.id}/restore`, { method: 'POST' });
+      load();
+      onToast('success', 'User restored as inactive. Review and activate separately.');
+    } catch (err: unknown) {
+      onToast('error', err instanceof Error ? err.message : 'Unable to restore user');
     }
   }
 
@@ -198,6 +213,10 @@ export function UserManagementView({
         </button>
       </div>
 
+      <div className="flex items-center gap-2 text-xs">
+        <button type="button" onClick={() => setShowArchived(false)} className={`px-3 py-2 rounded-lg border ${!showArchived ? 'bg-slate-900 text-white' : 'bg-white text-slate-600'}`}>Users</button>
+        <button type="button" onClick={() => setShowArchived(true)} className={`px-3 py-2 rounded-lg border ${showArchived ? 'bg-slate-900 text-white' : 'bg-white text-slate-600'}`}>Archives / Trash</button>
+      </div>
       <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
         <div className="max-h-[65vh] overflow-auto">
           <table className="w-full text-xs text-left whitespace-nowrap">
@@ -212,7 +231,7 @@ export function UserManagementView({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {users.map((u) => {
+              {users.filter(u => Boolean(u.archived_at) === showArchived).map((u) => {
                 const linked = u.trainer_code
                   ? `Trainer (${String(u.trainer_code)})`
                   : u.mentor_code
@@ -230,9 +249,13 @@ export function UserManagementView({
                     <td className="px-4 py-3 font-medium text-blue-700">{String(u.role_display_name)}</td>
                     <td className="px-4 py-3 text-slate-600">{linked}</td>
                     <td className={`px-4 py-3 font-medium ${Number(u.is_active) === 1 ? 'text-emerald-700' : 'text-red-600'}`}>
-                      {Number(u.is_active) === 1 ? 'Active' : 'Inactive'}
+                      {showArchived ? 'Archived' : Number(u.is_active) === 1 ? 'Active' : 'Inactive'}
+                      {showArchived && <div className="text-[10px] text-slate-500">{String(u.archived_at || '')}</div>}
                     </td>
                     <td className="px-4 py-3 text-right space-x-3">
+                      {showArchived ? (
+                        <button type="button" onClick={() => handleRestoreUser(u)} className="text-blue-600 hover:underline font-medium cursor-pointer">Restore</button>
+                      ) : (<>
                       <button type="button" onClick={() => openEdit(u)} className="text-blue-600 hover:underline font-medium cursor-pointer">
                         Edit
                       </button>
@@ -249,9 +272,10 @@ export function UserManagementView({
                       <button type="button" onClick={() => handleToggleActive(u)} className="text-amber-700 hover:underline font-medium cursor-pointer">
                         {Number(u.is_active) === 1 ? 'Deactivate' : 'Activate'}
                       </button>
-                      <button type="button" onClick={() => handleDeleteUser(u)} className="text-red-600 hover:underline font-medium cursor-pointer">
+                      {u.role_key !== 'admin' && <button type="button" onClick={() => handleDeleteUser(u)} className="text-red-600 hover:underline font-medium cursor-pointer">
                         Delete
-                      </button>
+                      </button>}
+                      </>)}
                     </td>
                   </tr>
                 );
