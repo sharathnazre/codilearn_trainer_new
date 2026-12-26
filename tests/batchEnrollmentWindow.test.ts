@@ -1,0 +1,16 @@
+import assert from 'node:assert/strict';
+import { newEnrollmentWindow, trainingCalendarDay, validateEnrollmentWindow } from '../server/batchEnrollmentWindow.ts';
+import { isOpenBatch } from '../server/routes/crmBridgeRoutes.ts';
+assert.equal(trainingCalendarDay(new Date('2026-12-26T22:00:00Z')),'2026-12-27');
+assert.deepEqual(newEnrollmentWindow('2027-01-10',undefined,undefined,'2026-12-27'),{open:'2026-12-27',close:'2027-01-10'});
+assert.deepEqual(newEnrollmentWindow('2026-12-26',undefined,undefined,'2026-12-27'),{open:'2026-12-27',close:'2026-12-27'});
+assert.deepEqual(newEnrollmentWindow('2026-12-26','2026-12-20','2027-01-15','2026-12-27'),{open:'2026-12-20',close:'2027-01-15'});
+assert.throws(()=>validateEnrollmentWindow('2026-02-30','2026-03-01'));
+assert.throws(()=>validateEnrollmentWindow('2027-01-10','2027-01-09'));
+const batch={id:1,course_id:1,course_version_id:1,main_trainer_id:1,co_trainer_id:null,mentor_id:null,preferred_language:'English',training_mode:'Online',max_capacity:2,batch_status:'Active',enrollment_status_override:null,enrollment_start_date:'2026-12-20',enrollment_closing_date:'2027-01-15'};
+assert.equal(isOpenBatch(batch,0,'2026-12-27'),true);
+assert.equal(isOpenBatch(batch,2,'2026-12-27'),false);
+assert.equal(isOpenBatch(batch,0,'2027-01-16'),false);
+assert.equal(isOpenBatch(batch,0,'2026-12-19'),false);
+assert.equal(isOpenBatch({...batch,batch_status:'Paused'},0,'2026-12-27'),false);
+console.log('11 batch enrollment window and CRM eligibility checks passed.');
