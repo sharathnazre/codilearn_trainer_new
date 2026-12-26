@@ -10,6 +10,7 @@ import {
   requirePermission,
 } from '../auth.ts';
 import { computeLearnerMetrics, getReferenceDate } from '../domainHelpers.ts';
+import { newEnrollmentWindow, trainingCalendarDay, validateEnrollmentWindow } from '../batchEnrollmentWindow.ts';
 
 const router = Router();
 
@@ -541,10 +542,11 @@ router.post(
     const batchCode =
       String(b.batchCode || '').trim() ||
       `CL-${course.course_code.slice(0, 4)}-${String(Number(countRow?.c || 0) + 10).padStart(2, '0')}`;
-    const startDate = String(b.classStartDate || getReferenceDate());
+    const startDate = String(b.classStartDate || trainingCalendarDay());
     const endDate = String(b.expectedCompletionDate || startDate);
 
     try {
+      const window = newEnrollmentWindow(startDate,b.enrollmentStartDate,b.enrollmentClosingDate);
       const id = await withTransaction(async (tx) => {
         const ins = await tx.execute(
           `INSERT INTO batches (
@@ -563,8 +565,8 @@ router.post(
             String(b.batchType || 'Weekday'),
             String(b.preferredLanguage || 'English'),
             String(b.trainingMode || 'Online'),
-            startDate,
-            startDate,
+            window.open,
+            window.close,
             Number(b.maxCapacity || 25),
             startDate,
             startDate,
@@ -679,8 +681,18 @@ router.post(
           continue;
         }
 
-        const startDate = String(r.startDate || r.classStartDate || r['Start Date'] || getReferenceDate()).trim();
+        const startDate = String(r.startDate || r.classStartDate || r['Start Date'] || trainingCalendarDay()).trim();
         const endDate = String(r.endDate || r.expectedCompletionDate || r['Expected End Date'] || startDate).trim();
+        let importWindow: { open: string; close: string };
+        try {
+          importWindow = newEnrollmentWindow(startDate,
+            String(r.enrollmentStartDate || r['Enrollment Opens'] || '').trim() || undefined,
+            String(r.enrollmentClosingDate || r['Enrollment Closes'] || '').trim() || undefined);
+        } catch (err) {
+          errors.push({row:rowNum,reason:err instanceof Error?err.message:'Invalid enrollment window.'});
+          continue;
+        }
+
 
         const ins = await tx.execute(
           `INSERT INTO batches (
@@ -696,8 +708,8 @@ router.post(
             course.version_id,
             String(r.description || ''),
             String(r.trainingMode || r.Mode || 'Online'),
-            startDate,
-            startDate,
+            importWindow.open,
+            importWindow.close,
             Number(r.maxCapacity || r.Capacity || 25),
             startDate,
             startDate,
@@ -750,6 +762,17 @@ router.patch(
     }
 
     const b = req.body || {};
+    let enrollmentWindow: { open: string; close: string } | null = null;
+    if (b.enrollmentStartDate !== undefined || b.enrollmentClosingDate !== undefined) {
+      try {
+        enrollmentWindow = validateEnrollmentWindow(
+          b.enrollmentStartDate ?? existing.enrollment_start_date,
+          b.enrollmentClosingDate ?? existing.enrollment_closing_date
+        );
+      } catch (err) {
+        res.status(400).json({error:err instanceof Error?err.message:'Invalid enrollment window.'});return;
+      }
+    }
 
     await withTransaction(async (tx) => {
       if (b.mainTrainerId && Number(b.mainTrainerId) !== Number(existing.main_trainer_id)) {
@@ -808,6 +831,8 @@ router.patch(
              preferred_language = COALESCE(?, preferred_language),
              training_mode = COALESCE(?, training_mode),
              max_capacity = COALESCE(?, max_capacity),
+             enrollment_start_date = COALESCE(?, enrollment_start_date),
+             enrollment_closing_date = COALESCE(?, enrollment_closing_date),
              class_start_date = COALESCE(?, class_start_date),
              expected_completion_date = COALESCE(?, expected_completion_date),
              class_days = COALESCE(?, class_days),
@@ -828,6 +853,8 @@ router.patch(
           b.preferredLanguage ?? null,
           b.trainingMode ?? null,
           b.maxCapacity ? Number(b.maxCapacity) : null,
+          enrollmentWindow?.open ?? null,
+          enrollmentWindow?.close ?? null,
           b.classStartDate ?? null,
           b.expectedCompletionDate ?? null,
           b.classDays ?? null,
